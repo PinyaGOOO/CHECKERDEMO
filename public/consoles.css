@@ -7,7 +7,7 @@ body { margin:0; color:var(--text); background:linear-gradient(145deg,#102134,va
 #account,.actions { display:flex; align-items:center; gap:10px; }
 main { max-width:1680px; margin:auto; padding:32px 34px 50px; }
 h1 { margin:0; font-size:clamp(27px,4vw,42px); letter-spacing:-.04em; }
-h2,p { margin:0 0 12px; } .lead,.hint,.state,#auth p { color:var(--muted); } .hint { font-size:13px; }
+h2,p { margin:0 0 12px; } .state { color:var(--muted); }
 #notice { color:var(--accent); } #notice:empty { display:none; }
 #auth { max-width:430px; margin:26px 0; padding:24px; border:1px solid var(--line); border-radius:14px; background:var(--panel); }
 form { display:grid; gap:8px; } form button { margin-top:5px; }
@@ -15,10 +15,7 @@ input,select,button { font:inherit; border:1px solid #385267; border-radius:7px;
 input,select { padding:8px 10px; } button { cursor:pointer; padding:8px 14px; }
 button:hover { border-color:var(--accent); } button:active { transform:translateY(1px); } button:disabled { opacity:.55; cursor:default; }
 :focus-visible { outline:2px solid var(--focus); outline-offset:3px; } .primary { color:#05262d; background:var(--accent); border-color:transparent; font-weight:700; }
-.console-toolbar, .global-actions { display:flex; align-items:center; gap:10px; }
-.console-toolbar { justify-content:space-between; margin:14px 0 16px; }
-.hint { margin:0; }
-.global-actions { flex-shrink:0; }
+.console-toolbar { display:flex; flex-wrap:wrap; justify-content:flex-end; gap:10px; margin:10px 0 16px; }
 #devices {
   display:grid; gap:14px; align-items:start;
   grid-template-columns:repeat(2,minmax(0,1fr));
@@ -58,12 +55,10 @@ button:hover { border-color:var(--accent); } button:active { transform:translate
   #devices { grid-template-columns:minmax(0,1fr); grid-template-areas:"isp" "hq-head" "hq-rtr" "hq-srv" "hq-cli" "br-head" "br-rtr" "br-fw" "br-srv"; }
   .device[data-vmid="100"] { width:100%; }
   .device .viewer { height:290px; }
-  .console-toolbar { align-items:flex-start; flex-direction:column; }
 }
 @media(max-width:620px){
   main { padding:24px 12px 40px; }
-  .global-actions { width:100%; }
-  .global-actions button { flex:1; }
+  .console-toolbar button { flex:1; }
   .device header { padding:8px 10px; }
   .device .viewer { height:250px; }
 }

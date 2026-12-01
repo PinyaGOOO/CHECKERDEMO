@@ -10,8 +10,9 @@ function harness(execute, extra = {}) {
     invalidate: () => counts.invalidated++,
     execute(...args) { counts.executions++; return execute(...args); }, ...extra
   });
-  async function api(method, url) {
-    const req = Object.assign(Readable.from([]), { socket: {}, method, url, headers: {} });
+  async function api(method, url, headers = {}) {
+    const req = Object.assign(Readable.from([]), { socket: {encrypted:true}, method, url,
+      headers: {host:"checker.test:8007", ...headers} });
     const res = {
       text: "", writeHead(status) { this.status = status; },
       write(data) { this.text += data; }, end(data = "") { this.text += data; }
@@ -112,8 +113,60 @@ test("checker serves the same-origin consoles and only their required assets", a
   assert.deepEqual(counts, { invalidated: 0, executions: 0 });
 });
 
-test("an active EcoRouter serial console prevents an assessment from taking it over", async () => {
-  const {api, counts} = harness(() => assert.fail("unexpected run"), {makeGateway:() => ({routerBusy:() => true})});
-  assert.equal((await api("POST","/api/runs")).status,409);
-  assert.equal(counts.executions,0);
+for (const fails of [false, true]) test("a new assessment disconnects consoles once before executing and releases them on "+
+  (fails ? "failure" : "success"), {timeout:3000}, async () => {
+  const started=deferred(), finish=deferred(), order=[];
+  let busy;
+  const {api, counts} = harness(async base => {
+    order.push("execute"); started.release();
+    await finish.promise;
+    if (fails) throw Error("fixture");
+    return base;
+  }, {makeGateway:({assessmentBusy}) => {
+    busy=assessmentBusy;
+    return {prepareAssessment(req) {
+      assert.equal(req.method,"POST"); assert.equal(req.url,"/api/runs");
+      order.push("disconnect"); return 7;
+    }};
+  }});
+  const launch = () => api("POST","/api/runs",{origin:"https://checker.test:8007"});
+  const all=await Promise.all([launch(),launch(),launch()]);
+  assert.ok(all.every(r=>r.status===202 && r.body.id===all[0].body.id));
+  assert.deepEqual(order,["disconnect"]); // Already reserved even while termproxy is settling.
+  assert.equal(busy(),true);
+  await started.promise;
+  assert.deepEqual(order,["disconnect","execute"]);
+  const joining=await launch();
+  assert.equal(joining.body.id,all[0].body.id);
+  finish.release();
+  await new Promise(setImmediate);
+  assert.equal(busy(),false);
+  assert.equal((await api("GET","/api/runs/"+joining.body.id)).body.status, fails?"failed":"completed");
+  assert.deepEqual(counts,{invalidated:1,executions:1});
+  assert.deepEqual(order,["disconnect","execute"]);
+});
+
+test("refused console takeover does not reserve a run, execute checks, or invalidate the assessment", async () => {
+  for (const status of [401,403]) {
+    const {api, counts} = harness(() => assert.fail("unauthorized run"), {
+      makeGateway:() => ({prepareAssessment() { throw Object.assign(Error("takeover denied"),{status}); }})
+    });
+    const before=(await api("GET","/api/assessment")).body;
+    const denied=await api("POST","/api/runs",{origin:"https://checker.test:8007"});
+    assert.equal(denied.status,status); assert.equal(denied.body.error,"takeover denied");
+    assert.deepEqual((await api("GET","/api/assessment")).body,before);
+    assert.deepEqual(counts,{invalidated:0,executions:0});
+  }
+});
+
+test("foreign Origin and cross-site Fetch Metadata are rejected before console teardown", async () => {
+  let prepared=0;
+  const {api, counts}=harness(() => assert.fail("cross-site run"), {
+    makeGateway:() => ({prepareAssessment() { prepared++; return 0; }})
+  });
+  for (const headers of [{origin:"https://elsewhere.test"},{"sec-fetch-site":"cross-site"}]) {
+    assert.equal((await api("POST","/api/runs",headers)).status,403);
+  }
+  assert.equal(prepared,0);
+  assert.deepEqual(counts,{invalidated:0,executions:0});
 });

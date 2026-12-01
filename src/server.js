@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { readFile } from "node:fs/promises";
+import { setTimeout as delay } from "node:timers/promises";
 import { extname, join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { pendingAssessment } from "./data/assessment.js";
@@ -49,7 +50,7 @@ function publishRunEvent(run, payload) {
   return event;
 }
 
-function beginRun(runs, execute, invalidate) {
+function beginRun(runs, execute, invalidate, disconnected) {
   const run = {
     id: `run-${randomUUID()}`,
     status: "running",
@@ -64,6 +65,9 @@ function beginRun(runs, execute, invalidate) {
   runs.active = run; // Deduplicate simultaneous POST requests before yielding.
   queueMicrotask(async () => {
     try {
+      // The gateway already closed its sockets; give PVE's termproxy time to
+      // detach from serial0 before the checker attempts its first guest read.
+      if (disconnected > 0) await delay(200);
       invalidate();
       const base = pendingAssessment();
       base.lab.startedAt = run.startedAt;
@@ -186,9 +190,20 @@ async function handleRequest(request, response, runs, execute, invalidate, gatew
   }
 
   if (request.method === "POST" && url.pathname === "/api/runs") {
+    if (request.headers["sec-fetch-site"] === "cross-site" ||
+        (request.headers.origin !== undefined && request.headers.origin !== "https://" + request.headers.host)) {
+      return json(response, 403, { error: "Запустите проверку со страницы Checker" });
+    }
     if (runs.active) return json(response, 202, runProgress(runs.active));
-    if (gateway.routerBusy()) return json(response, 409, { error: "Закройте serial-консоль EcoRouter перед запуском проверки" });
-    return json(response, 202, runProgress(beginRun(runs, execute, invalidate)));
+    let disconnected;
+    try { disconnected = gateway.prepareAssessment(request); }
+    catch (error) {
+      if (error.status !== 401 && error.status !== 403) throw error;
+      return json(response, error.status, { error: error.message });
+    }
+    // Keep teardown and the reservation synchronous: no new ticket can be
+    // issued and no second run started between them.
+    return json(response, 202, runProgress(beginRun(runs, execute, invalidate, disconnected)));
   }
 
   const runMatch = url.pathname.match(/^\/api\/runs\/([^/]+)(\/events)?$/);

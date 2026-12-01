@@ -10,8 +10,10 @@ const MIN = 60000, MAX_BODY = 8192, GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11
 const nonce = () => randomBytes(32).toString("base64url");
 const fault = (status, message) => Object.assign(new Error(message), { status });
 const centerReplaced = () => Object.assign(fault(409, "Управление консолями передано другой вкладке. Откройте центр заново."), {code:"CENTER_REPLACED"});
-// RFC 6455 private close code 4001. Server-to-browser frames are not masked.
+const assessmentRunning = () => Object.assign(fault(409, "Консоли отключены автопроверкой. Подключитесь после её завершения."), {code:"ASSESSMENT_RUNNING"});
+// RFC 6455 private close codes 4001 (takeover) and 4002 (assessment).
 const replacedFrame = Buffer.from([0x88, 2, 0x0f, 0xa1]);
+const assessmentFrame = Buffer.from([0x88, 2, 0x0f, 0xa2]);
 const PVE_ERROR = "Proxmox недоступен либо не прошёл проверку TLS";
 const cookie = (id, age) => `${COOKIE}=${id}; Path=/; Max-Age=${age}; Secure; HttpOnly; SameSite=Strict`;
 const isOrigin = req => !!req.socket.encrypted && !!req.headers.host && req.headers.origin === "https://" + req.headers.host;
@@ -82,18 +84,18 @@ export function createPveConsoleGateway({ assessmentBusy = () => false, request 
   openUpgrade = handshake, now = Date.now, node = hostname().split(".")[0] } = {}) {
   if (!/^[a-z0-9][a-z0-9-]*$/i.test(node)) throw new Error("Некорректное имя узла Proxmox");
   const sessions = new Map(), handles = new Map(), serialLocks = new Map(), attempts = new Map();
-  const router = id => id === 101 || id === 102;
+  let assessmentGeneration = 0;
 
-  function release(h, replaced = false) {
+  function release(h, closeFrame) {
     if (handles.get(h.id) !== h) return;
     handles.delete(h.id);
     if (serialLocks.get(h.vmid) === h.id) serialLocks.delete(h.vmid);
     sessions.get(h.owner)?.handles.delete(h.id);
-    h.cancel?.(replaced);
+    h.cancel?.(closeFrame);
   }
-  function retireCenter(s, replaced = false) {
+  function retireCenter(s, closeFrame) {
     s.center = null;
-    for (const id of [...s.handles]) { const h = handles.get(id); if (h) release(h, replaced); }
+    for (const id of [...s.handles]) { const h = handles.get(id); if (h) release(h, closeFrame); }
   }
   function revoke(id) {
     const s = sessions.get(id);
@@ -107,6 +109,28 @@ export function createPveConsoleGateway({ assessmentBusy = () => false, request 
     for (const [ip,v] of attempts) if (v.until <= t) attempts.delete(ip);
   }
   const sweep = setInterval(reap, 5000); sweep.unref();
+  // Called synchronously immediately before the server marks the run active.
+  // Check all owners before disconnecting any of them; never touch external PVE clients.
+  function prepareAssessment(req) {
+    if (req.headers["sec-fetch-site"] === "cross-site" || (req.headers.origin !== undefined && !isOrigin(req))) {
+      throw fault(403,"Неверный источник запроса");
+    }
+    reap();
+    const count = handles.size;
+    if (count) {
+      if (!isOrigin(req)) throw fault(403,"Запустите автопроверку со страницы Checker по HTTPS");
+      const s = sessions.get(sessionId(req));
+      if (!s || s.tfa) throw fault(401,"Войдите в центр консолей и повторите запуск автопроверки");
+      for (const h of handles.values()) {
+        if (s.user !== "root@pam" && sessions.get(h.owner)?.user !== s.user) {
+          throw fault(403,"Есть консоли другой учётной записи. Для их отключения запустите автопроверку под root.");
+        }
+      }
+    }
+    ++assessmentGeneration;
+    for (const h of handles.values()) release(h, assessmentFrame);
+    return count;
+  }
   function allowAttempt(ip) {
     if (!attempts.has(ip) && attempts.size >= 2048) throw fault(429, "Слишком много попыток. Попробуйте позже");
     const a = attempts.get(ip) || {until:now() + MIN, n:0};
@@ -168,7 +192,7 @@ export function createPveConsoleGateway({ assessmentBusy = () => false, request 
         // A page claims the workbench exactly once, not whenever a tile retries.
         // root@pam is PVE's superuser; its takeover is local to this Checker.
         for (const prior of sessions.values()) {
-          if (prior.center && (prior.user === s.user || s.user === "root@pam")) retireCenter(prior, true);
+          if (prior.center && (prior.user === s.user || s.user === "root@pam")) retireCenter(prior, replacedFrame);
         }
         s.center = nonce();
         json(res,200,{center:s.center}); return true;
@@ -176,12 +200,14 @@ export function createPveConsoleGateway({ assessmentBusy = () => false, request 
       const m = /^\/api\/console\/(10[0-6])\/open$/.exec(path);
       if (!m) throw fault(404,"Не найдено");
       if (!s || s.tfa) throw fault(401,"Войдите в Proxmox");
+      if (assessmentBusy()) throw assessmentRunning();
+      const generation = assessmentGeneration;
       const vmid = Number(m[1]), {mode,center} = await body(req);
       if (sessions.get(id) !== s || s.until <= now()) throw fault(401,"Сессия истекла");
       if (!s.center || center !== s.center) throw centerReplaced();
       if (mode !== "serial" && mode !== "vnc") throw fault(400,"Неизвестный тип консоли");
-      if (mode === "serial" && (serialLocks.has(vmid) || (router(vmid) && assessmentBusy())))
-        throw fault(409,"Serial-консоль занята; дождитесь завершения проверки или сеанса");
+      if (assessmentBusy() || generation !== assessmentGeneration) throw assessmentRunning();
+      if (mode === "serial" && serialLocks.has(vmid)) throw fault(409,"Serial-консоль уже занята");
       if (s.handles.size >= 10 || handles.size >= 128) throw fault(429,"Слишком много открытых консолей");
       const h = {id:nonce(),owner:id,vmid,until:now() + 20000,used:false};
       handles.set(h.id,h); s.handles.add(h.id);
@@ -192,6 +218,7 @@ export function createPveConsoleGateway({ assessmentBusy = () => false, request 
           mode === "serial" ? {serial:"serial0"} : {websocket:"1","generate-password":"1"}, s);
         if (sessions.get(id) !== s || s.until <= now()) throw fault(401,"Сессия истекла");
         if (center !== s.center) throw centerReplaced();
+        if (assessmentBusy() || generation !== assessmentGeneration) throw assessmentRunning();
         if (handles.get(h.id) !== h) throw fault(409,"Время подключения истекло");
         const port = Number(r.port);
         if (!Number.isInteger(port) || port < 5900 || port > 5999 || typeof r.ticket !== "string" || !r.ticket ||
@@ -200,7 +227,7 @@ export function createPveConsoleGateway({ assessmentBusy = () => false, request 
         h.until = now() + 10000;
         json(res,200,{user:r.user,ticket:r.ticket,password:r.password || r.ticket,wsPath:"/api/console/socket/" + h.id});
       } catch (e) { release(h); throw e; }
-    } catch (e) { json(res,e.status || 502,{error:e.status ? e.message : PVE_ERROR,...(e.code === "CENTER_REPLACED" ? {code:e.code} : {})}); }
+    } catch (e) { json(res,e.status || 502,{error:e.status ? e.message : PVE_ERROR,...(["CENTER_REPLACED","ASSESSMENT_RUNNING"].includes(e.code) ? {code:e.code} : {})}); }
     return true;
   }
 
@@ -219,11 +246,11 @@ export function createPveConsoleGateway({ assessmentBusy = () => false, request 
     h.used = true; socket.pause();
     let up, peer, upgraded = false;
     const finish = () => { if (handles.get(h.id) === h) release(h); };
-    h.cancel = replaced => {
+    h.cancel = closeFrame => {
       if (peer) { socket.unpipe?.(peer); peer.unpipe?.(socket); }
       up?.destroy(); peer?.destroy();
-      if (replaced && upgraded && !socket.destroyed) {
-        socket.end(replacedFrame);
+      if (closeFrame && upgraded && !socket.destroyed) {
+        socket.end(closeFrame);
         if (!socket.destroyed) socket.setTimeout(1000, () => socket.destroy());
       } else socket.destroy();
     };
@@ -250,6 +277,6 @@ export function createPveConsoleGateway({ assessmentBusy = () => false, request 
       up.once("response",response => { response.resume(); finish(); }); up.once("error",finish); up.end();
     } catch { finish(); }
   }
-  return {handle, upgrade, routerBusy:() => { reap(); return serialLocks.has(101) || serialLocks.has(102); },
+  return {handle, upgrade, prepareAssessment, routerBusy:() => { reap(); return serialLocks.has(101) || serialLocks.has(102); },
     close:() => { clearInterval(sweep); for (const id of sessions.keys()) revoke(id); }};
 }

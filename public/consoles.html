@@ -16,7 +16,6 @@
     </header>
     <main>
       <h1>Консоли виртуальных машин</h1>
-      <p class="lead">Консоли подключаются автоматически. При входе с той же учётной записью в другом окне управление перейдёт туда.</p>
       <p id="notice" role="status" aria-live="polite">Проверяем сессию…</p>
       <section id="auth" hidden aria-labelledby="access-heading">
         <h2 id="access-heading">Вход</h2>
@@ -36,11 +35,8 @@
       </section>
       <section id="workbench" hidden aria-label="Доступ к устройствам стенда">
         <div class="console-toolbar">
-          <p class="hint">Перед автопроверкой освободите serial-консоли маршрутизаторов: отключите их здесь или закройте вкладку.</p>
-          <div class="global-actions">
-            <button type="button" class="primary" id="connect-all">Подключить все</button>
-            <button type="button" id="disconnect-all">Отключить все</button>
-          </div>
+          <button type="button" class="primary" id="connect-all">Подключить все</button>
+          <button type="button" id="disconnect-all">Отключить все</button>
         </div>
         <div id="devices">
           <div class="branch-heading hq-heading"><span>Левая линия</span><strong>HQ</strong></div>

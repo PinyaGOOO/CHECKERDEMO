@@ -286,3 +286,68 @@ test("logout stays available without a center for an unclaimed login or a pendin
     assert.deepEqual((await http("session",{cookie,method:"GET"})).json,{user:null});
   }
 });
+
+function runRequest(cookie, headers={}) {
+  return {headers:{host:"checker.test:8007",origin,cookie,...headers},socket:{encrypted:true}};
+}
+
+test("assessment drops all managed serial and VNC connections and reservations, without logging out their owners",async t=>{
+  let busy=false;
+  const {login,enter,http,open,dial,active,gateway}=centerFixture(t,{assessmentBusy:()=>busy});
+  const a=await login(), ac=await enter(a), b=await login("operator"), bc=await enter(b), root=await login("root");
+  const serial=await active(a,ac,100,"serial"), vnc=await active(b,bc,106,"vnc");
+  const unused=await open(b,bc,102);
+  const upgrading=dial(a,(await open(a,ac,103,"vnc")).json.wsPath);
+  assert.equal(gateway.prepareAssessment(runRequest(root)),4);
+  busy=true;
+  for (const {client,peer} of [serial,vnc]) {
+    assert.ok(peer.destroyed);
+    assert.deepEqual(Buffer.concat(client.buffers),Buffer.from([0x88,2,0x0f,0xa2]));
+  }
+  assert.ok(upgrading.destroyed);
+  assert.match(dial(b,unused.json.wsPath).data,/403/);
+  const freshCenter=await enter(b); // The page can be opened now; only VM connections are gated.
+  for (const [id,mode] of [[100,"serial"],[102,"serial"],[103,"vnc"]]) {
+    const r=await open(b,freshCenter,id,mode);
+    assert.equal(r.status,409); assert.equal(r.json.code,"ASSESSMENT_RUNNING");
+  }
+  busy=false;
+  assert.equal((await http("session",{cookie:a,method:"GET"})).json.user,good.username);
+  assert.equal((await open(a,ac,100)).status,200);
+  assert.equal((await open(b,freshCenter,103,"vnc")).status,200);
+});
+
+test("the assessment route cannot be used to disconnect other users' consoles without their authority",async t=>{
+  const {login,enter,active,gateway}=centerFixture(t);
+  const a=await login(), anotherSession=await login(), ac=await enter(a), b=await login("operator"), bc=await enter(b);
+  assert.equal(gateway.prepareAssessment(runRequest(undefined,{origin:undefined})),0);
+  assert.throws(()=>gateway.prepareAssessment(runRequest(undefined,{origin:"https://other.invalid"})),{status:403});
+  const av=await active(a,ac,103,"vnc");
+  assert.throws(()=>gateway.prepareAssessment(runRequest()),{status:401});
+  assert.throws(()=>gateway.prepareAssessment(runRequest(a,{origin:undefined})),{status:403});
+  assert.throws(()=>gateway.prepareAssessment(runRequest(a,{"sec-fetch-site":"cross-site"})),{status:403});
+  assert.throws(()=>gateway.prepareAssessment(runRequest(b)),{status:403});
+  assert.equal(av.peer.destroyed,false);
+  assert.equal(gateway.prepareAssessment(runRequest(anotherSession)),1);
+  const a2=await active(a,ac,101,"serial"), bv=await active(b,bc,104,"serial");
+  assert.throws(()=>gateway.prepareAssessment(runRequest(a)),{status:403});
+  assert.equal(a2.peer.destroyed,false); assert.equal(bv.peer.destroyed,false);
+});
+
+test("a delayed ticket arriving even after an entire assessment cannot become usable or remove its successor",async t=>{
+  let started, complete;
+  const pendingRequest=new Promise(resolve=>{started=resolve;});
+  const {login,enter,open,gateway}=centerFixture(t,{request:async path=>{
+    if (path==="/access/ticket") return good;
+    if (!complete) { const issued=new Promise(resolve=>{complete=resolve;}); started(); await issued; }
+    return {user:good.username,port:5901,ticket:"PVEVNC:temporary"};
+  }});
+  const a=await login(), ac=await enter(a), slow=open(a,ac,101);
+  await pendingRequest;
+  assert.equal(gateway.prepareAssessment(runRequest(a)),1);
+  assert.equal((await open(a,ac,101)).status,200); // The run has already ended.
+  complete();
+  const r=await slow;
+  assert.equal(r.status,409); assert.equal(r.json.code,"ASSESSMENT_RUNNING"); assert.equal(r.json.wsPath,undefined);
+  assert.equal((await open(a,ac,101)).status,409);
+});

@@ -10,6 +10,7 @@ let center = null, claim = null, replaced = false;
 let wave = 0, opening = false, pageActive = true, authVersion = 0;
 const views = new Map();
 const status = (message) => { $("notice").textContent = message; };
+const assessmentNotice = "Консоли отключены на время автопроверки. После неё можно подключиться снова.";
 async function api(action, body, signal) {
   const options = { method:body === undefined ? "GET" : "POST", cache:"no-store", credentials:"same-origin", signal };
   if (body !== undefined) {
@@ -72,6 +73,11 @@ function centerReplaced() {
   $("workbench").inert = true;
   $("logout").disabled = true;
   status("Консоли открыты в другом окне. Чтобы вернуть управление сюда, обновите страницу.");
+}
+function assessmentStarted() {
+  // Cancel pending viewers as well; only a deliberate reconnect should open them again.
+  closeAll();
+  status(assessmentNotice);
 }
 
 async function loginAction(event, action, values) {
@@ -187,11 +193,18 @@ function card(id, name, defaultMode = "serial") {
   });
   async function connect(manual) {
     if (active || !center || !pageActive) return;
+    if ($("notice").textContent === assessmentNotice) status("");
     const mode = select.value;
     const entry = { disposers:[], controller:new AbortController() };
     active = entry;
     const current = () => active === entry;
     const fail = (message) => { if (current()) close(message); };
+    const closedByGateway = code => {
+      if (!current()) return false;
+      if (code === 4001) { centerReplaced(); return true; }
+      if (code === 4002) { assessmentStarted(); return true; }
+      return false;
+    };
     const ready = () => {
       if (current()) { full.hidden = typeof row.requestFullscreen !== "function"; toggle.textContent = "Отключить"; label.textContent = "Подключена"; }
     };
@@ -211,7 +224,7 @@ function card(id, name, defaultMode = "serial") {
         // raw-channel constructor so replacement also works for a VNC-only user.
         const ws = new WebSocket(url, "binary");
         entry.disposers.push(() => ws.close());
-        ws.addEventListener("close", event => { if (current() && event.code === 4001) centerReplaced(); });
+        ws.addEventListener("close", event => closedByGateway(event.code));
         const rfb = new RFB(host, ws, { credentials:{ password:link.password } });
         entry.disposers.push(() => rfb.disconnect());
         rfb.scaleViewport = true; rfb.showDotCursor = true;
@@ -247,8 +260,7 @@ function card(id, name, defaultMode = "serial") {
         };
         ws.onerror = () => fail("Ошибка соединения с serial-консолью");
         ws.onclose = event => {
-          if (!current()) return;
-          if (event.code === 4001) centerReplaced(); else fail("Соединение serial закрыто");
+          if (!closedByGateway(event.code)) fail("Соединение serial закрыто");
         };
         // xterm also emits onData for terminal-generated responses. Only the
         // focused console should feed the guest; never send an empty input frame.
@@ -265,6 +277,7 @@ function card(id, name, defaultMode = "serial") {
     } catch (error) {
       if (!current()) return;
       if (error.status === 409 && error.code === "CENTER_REPLACED") { centerReplaced(); return; }
+      if (error.status === 409 && error.code === "ASSESSMENT_RUNNING") { assessmentStarted(); return; }
       fail(error.message);
       if (error.status === 401) { showSession({}); status("Сессия истекла. Войдите снова."); }
     }

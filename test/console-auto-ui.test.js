@@ -14,7 +14,7 @@ const tick = () => new Promise(resolve => setImmediate(resolve));
 // Evaluate the actual browser entrypoint: auth forms, its open/close state,
 // fetch calls and viewer lifecycles run as shipped. Only browser APIs and the
 // two terminal rendering libraries are fakes; no PVE network is contacted.
-function browser({session = {}, login = {user:"teacher@pam"}, deny, blockOpens=false, blockClaims=false, stale=false, staleLogout=false} = {}) {
+function browser({session = {}, login = {user:"teacher@pam"}, deny, blockOpens=false, blockClaims=false, stale=false, staleLogout=false, assessmentRunning=()=>false} = {}) {
   const opens = [], sockets = [], focus = [], timers = new Map(), pendingOpens = [], pendingClaims = [];
   const calls = [], terminals = [];
   let time = 0, serial = 0;
@@ -82,6 +82,7 @@ function browser({session = {}, login = {user:"teacher@pam"}, deny, blockOpens=f
     if (blockOpens) await new Promise(resolve=>pendingOpens.push(resolve));
     if (vm===deny) return reply(403,{error:"Нет права VM.Console"});
     if (stale) return reply(409,{error:"Центр заменён",code:"CENTER_REPLACED"});
+    if (assessmentRunning()) return reply(409,{error:"Идёт автопроверка",code:"ASSESSMENT_RUNNING"});
     return reply(200,{user:"teacher@pam",ticket:"test",password:"test",wsPath:"/api/console/socket/mock_"+vm});
   }
   const loadViewer = async path => path.includes("novnc") ? {default:RFB} :
@@ -188,6 +189,36 @@ test("a stale center response stops outstanding opens and does not request anoth
   assert.match(ui.get("notice").textContent,/в другом окне/);
   ui.get("connect-all").click();await ui.settle();
   assert.equal(ui.calls.length,count);
+});
+
+for (const vmid of [101,103]) test("assessment disconnect on VM "+vmid+" closes all viewers until a manual reconnect without replacing the center", async () => {
+  const ui=browser({session:{user:"teacher@pam"}});
+  await ui.settle();
+  const old=ui.sockets.slice();
+  old.find(s=>s.url.endsWith("/mock_"+vmid)).serverClose(4002);
+  await ui.settle(20000);
+  assert.ok(old.every(s=>s.closed)); assertAllOnce(ui);
+  assert.match(ui.get("notice").textContent,/автопроверк/i);
+  assert.equal(ui.get("workbench").inert,false);
+  assert.equal(ui.get("logout").disabled,false);
+  ui.get("connect-all").click(); await ui.settle();
+  assert.equal(ui.get("notice").textContent,"");
+  assertAllOnce({opens:ui.opens.slice(7)});
+  assert.equal(ui.calls.filter(u=>u.endsWith("/center")).length,1);
+});
+
+test("assessment in progress cancels the queued ticket requests and does not retry in background",async()=>{
+  let busy=true;
+  const ui=browser({session:{user:"teacher@pam"},assessmentRunning:()=>busy});
+  await ui.settle();
+  const attempts=ui.opens.length;
+  assert.ok(attempts>=1 && attempts<=2);
+  assert.equal(ui.sockets.length,0);
+  assert.match(ui.get("notice").textContent,/автопроверк/i);
+  busy=false;
+  await ui.settle(30000); assert.equal(ui.opens.length,attempts);
+  ui.get("connect-all").click(); await ui.settle();
+  assertAllOnce({opens:ui.opens.slice(attempts)});
 });
 
 test("logout after all old sockets are closed presents the old lease, and a rejected logout leaves the new session alone", async () => {
