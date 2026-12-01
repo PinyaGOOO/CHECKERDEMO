@@ -16,7 +16,7 @@
     </header>
     <main>
       <h1>Консоли виртуальных машин</h1>
-      <p class="lead">Откройте терминал или графический экран нужной машины.</p>
+      <p class="lead">После входа терминалы и графические экраны стенда подключатся автоматически.</p>
       <p id="notice" role="status" aria-live="polite">Проверяем сессию…</p>
       <section id="auth" hidden aria-labelledby="access-heading">
         <h2 id="access-heading">Вход через Proxmox</h2>
@@ -36,8 +36,17 @@
         </form>
       </section>
       <section id="workbench" hidden aria-label="Доступ к устройствам стенда">
-        <p class="hint">Serial использует физическую консоль VM. Отключите её перед автопроверкой маршрутизатора.</p>
-        <div id="devices"></div>
+        <div class="console-toolbar">
+          <p class="hint">Перед автопроверкой освободите serial-консоли маршрутизаторов: отключите их здесь или закройте вкладку.</p>
+          <div class="global-actions">
+            <button type="button" class="primary" id="connect-all">Подключить все</button>
+            <button type="button" id="disconnect-all">Отключить все</button>
+          </div>
+        </div>
+        <div id="devices">
+          <div class="branch-heading hq-heading"><span>Левая линия</span><strong>HQ</strong></div>
+          <div class="branch-heading br-heading"><span>Правая линия</span><strong>BR</strong></div>
+        </div>
       </section>
     </main>
     <script type="module" src="/consoles.js"></script>
