@@ -1,32 +1,45 @@
 <!doctype html>
 <html lang="ru">
   <head>
-    <meta charset="UTF-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <meta name="description" content="Централизованное управление консолями виртуальных машин" />
-    <title>Центр управления · Web Demo Checker</title>
-    <link rel="icon" href="/favicon.svg" type="image/svg+xml" />
-    <link rel="stylesheet" href="/vendor/xterm/xterm.css" />
-    <link rel="stylesheet" href="/consoles.css" />
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="referrer" content="no-referrer">
+    <title>Консоли виртуальных машин · Web Demo Checker</title>
+    <link rel="icon" href="/favicon.svg" type="image/svg+xml">
+    <link rel="stylesheet" href="/consoles.css">
+    <link rel="stylesheet" href="/vendor/xterm/xterm.css">
   </head>
   <body>
     <header class="console-topbar">
-      <a class="console-brand" id="dashboard-link" href="#">
-        <span class="brand-mark" aria-hidden="true"><i></i><i></i><i></i></span>
-        <span><strong>Web Demo Checker</strong><small>Console center</small></span>
-      </a>
-      <div class="topbar-actions"><span id="secure-user">root-консоли · HTTPS</span></div>
+      <a class="brand" href="/">← Web Demo Checker</a>
+      <div id="account" hidden><span id="username-display"></span><button id="logout" type="button">Выйти</button></div>
     </header>
-
     <main>
-      <section class="console-heading">
-        <div><span class="eyebrow">ЦЕНТРАЛИЗОВАННОЕ УПРАВЛЕНИЕ</span><h1>Консоли устройств</h1><p>Serial CLI и графические VNC-консоли всех виртуальных машин на одной странице.</p></div>
-        <div class="global-actions"><button id="connect-all" class="primary-button" type="button">Подключить все</button><button id="disconnect-all" class="secondary-button" type="button">Отключить все</button></div>
+      <h1>Консоли виртуальных машин</h1>
+      <p class="lead">Откройте терминал или графический экран нужной машины.</p>
+      <p id="notice" role="status" aria-live="polite">Проверяем сессию…</p>
+      <section id="auth" hidden aria-labelledby="access-heading">
+        <h2 id="access-heading">Вход через Proxmox</h2>
+        <p>Используйте свою учётную запись Proxmox с правом на консоль этой VM.</p>
+        <form id="login" method="post">
+          <label for="username">Логин с областью</label>
+          <input id="username" type="text" autocomplete="username" spellcheck="false" placeholder="user@pam" required maxlength="250">
+          <label for="password">Пароль</label>
+          <input id="password" type="password" autocomplete="current-password" required>
+          <button type="submit" class="primary">Войти</button>
+        </form>
+        <form id="verify" method="post" hidden>
+          <label for="otp">Код из приложения-аутентификатора</label>
+          <input id="otp" type="text" autocomplete="one-time-code" inputmode="numeric" pattern="[0-9]{6}" maxlength="6" required>
+          <button type="submit" class="primary">Подтвердить</button>
+          <button type="button" id="cancel-otp">Назад</button>
+        </form>
       </section>
-      <div class="warning"><strong>Важно:</strong> пока serial-консоли подключены здесь, автопроверка EcoRouter может временно не получить к ним доступ. После закрытия вкладки соединения освобождаются автоматически.</div>
-      <section id="console-grid" class="console-grid" aria-label="Консоли виртуальных машин"></section>
+      <section id="workbench" hidden aria-label="Доступ к устройствам стенда">
+        <p class="hint">Serial использует физическую консоль VM. Отключите её перед автопроверкой маршрутизатора.</p>
+        <div id="devices"></div>
+      </section>
     </main>
-
     <script type="module" src="/consoles.js"></script>
   </body>
 </html>

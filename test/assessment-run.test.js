@@ -4,11 +4,11 @@ import { Readable } from "node:stream";
 import { createRequestHandler } from "../src/server.js";
 
 // Exercise the real request handler with injected transports, never a VM or listener.
-function harness(execute) {
+function harness(execute, extra = {}) {
   const counts = { invalidated: 0, executions: 0 };
   const handle = createRequestHandler({
     invalidate: () => counts.invalidated++,
-    execute(...args) { counts.executions++; return execute(...args); }
+    execute(...args) { counts.executions++; return execute(...args); }, ...extra
   });
   async function api(method, url) {
     const req = Object.assign(Readable.from([]), { socket: {}, method, url, headers: {} });
@@ -97,19 +97,23 @@ test("a failed run keeps the previous completed assessment", async () => {
   assert.deepEqual((await api("GET", "/api/assessment")).body, previous);
 });
 
-test("checker only serves dashboard assets; retired console, API and vendor routes are unreachable", async () => {
+test("checker serves the same-origin consoles and only their required assets", async () => {
   const { api, counts } = harness(() => assert.fail("unexpected run"));
   for (const [method, path] of [
-    ["GET", "/api/console/session"], ["GET", "/api/console/events"],
-    ["POST", "/api/console/101/connect"], ["POST", "/api/console/106/input"],
-    ["GET", "/api/console/103/vnc"], ["GET", "/consoles.html"], ["GET", "/consoles.js"],
-    ["GET", "/consoles.css"], ["GET", "/vendor/novnc/core/rfb.js"], ["GET", "/vendor/xterm/xterm.mjs"]
+    ["GET", "/vendor/novnc/package.json"], ["GET", "/vendor/something.js"], ["GET", "/src/server.js"]
   ]) assert.equal((await api(method, path)).status, 404, path);
-  for (const path of ["/", "/criteria.html", "/simulation.html"]) {
+  for (const path of ["/", "/criteria.html", "/simulation.html", "/consoles.html", "/console-wire.js",
+    "/consoles.js", "/consoles.css", "/vendor/xterm/xterm.mjs", "/vendor/novnc/core/rfb.js"]) {
     const page = await api("GET", path);
     assert.equal(page.status, 200);
-    assert.doesNotMatch(page.body, /consoles\.html|:8443/);
+    assert.doesNotMatch(page.body, /:8443/);
   }
   assert.equal((await api("GET", "/api/health")).body.ok, true);
   assert.deepEqual(counts, { invalidated: 0, executions: 0 });
+});
+
+test("an active EcoRouter serial console prevents an assessment from taking it over", async () => {
+  const {api, counts} = harness(() => assert.fail("unexpected run"), {makeGateway:() => ({routerBusy:() => true})});
+  assert.equal((await api("POST","/api/runs")).status,409);
+  assert.equal(counts.executions,0);
 });

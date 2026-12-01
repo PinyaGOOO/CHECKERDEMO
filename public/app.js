@@ -43,22 +43,16 @@ function renderSummary() {
 
   $("#lab-title").textContent = lab.title;
   $("#lab-subtitle").textContent = lab.subtitle;
-  const live = lab.connection?.ok;
-  $("#connection-label").textContent = live ? lab.connection.node : pending ? "Ожидает запуска" : "Нет соединения";
-  $("#connection-dot").classList.toggle("offline", !live);
-  $("#data-mode").textContent = live ? "Данные Proxmox" : pending ? "Ещё не проверено" : "Данные недоступны";
-  $("#data-mode").classList.toggle("mock", !live);
   $("#checked-at").textContent = formatDate(lab.checkedAt);
   $("#score-value").textContent = hasScore ? formatScore(score) : "—";
   $("#score-max").textContent = max ? `/ ${max}` : "";
   $("#score-percent").textContent = percent == null ? "—" : `${percent}%`;
   $("#score-ring").style.setProperty("--score", percent || 0);
-  $("#score-caption").textContent = pending ? "Запустите проверку, чтобы получить результат" : official ? `${official.evaluatedCount} из ${official.criteria.length} официальных критериев оценено` : "Официальный расчёт недоступен";
+  $("#score-caption").textContent = pending ? "Запустите проверку, чтобы получить результат" : official ? `Оценено критериев: ${official.evaluatedCount} из ${official.criteria.length}` : "Расчёт недоступен";
   $("#passed-count").textContent = summaryChecks.filter((check) => check.status === "pass").length;
   $("#warning-count").textContent = summaryChecks.filter((check) => check.status === "warning").length;
   $("#failed-count").textContent = summaryChecks.filter((check) => check.status === "fail").length;
   $("#unknown-count").textContent = summaryChecks.filter((check) => check.status === "unknown").length;
-  $("#online-count").textContent = pending ? "—" : `${devices.filter((device) => device.state === "running").length}/${devices.length} online`;
 }
 
 function renderDevices() {
@@ -87,7 +81,6 @@ function renderDetail() {
   $("#detail-empty").hidden = true;
   $("#detail-content").hidden = false;
   $("#device-name").textContent = `${device.vmid} · ${device.name}`;
-  $("#device-role").textContent = device.role;
   $("#device-state").textContent = device.state === "unknown" ? "НЕИЗВЕСТНО" : device.state.toUpperCase();
   $("#device-state").classList.toggle("stopped", device.state !== "running");
   $("#device-score").textContent = device.checks.some((check) => check.status !== "unknown") ? device.checks.filter((check) => check.status === "pass").length : "—";
@@ -110,7 +103,7 @@ function renderDetail() {
     item.innerHTML = `
       <button class="check-summary" aria-expanded="false">
         <span class="status-symbol ${check.status}">${meta.symbol}</span>
-        <span class="check-title"><strong>${check.title}${check.source === "live" ? '<em class="live-badge">LIVE</em>' : ""}</strong><small>${meta.label} · ${check.method}</small></span>
+        <span class="check-title"><strong>${check.title}</strong><small>${meta.label} · ${check.method}</small></span>
         <span class="check-score">${meta.label}</span>
         <span class="expand-icon">⌄</span>
       </button>

@@ -12,6 +12,8 @@ ExecStart=/usr/bin/node /opt/web-demo-checker/src/server.js
 EnvironmentFile=-/etc/web-demo-checker/checker.env
 Environment=NODE_ENV=production
 Environment=PORT=8007
+Environment=CHECKER_TLS_CERT=/etc/web-demo-checker/site-tls/server.crt
+Environment=CHECKER_TLS_KEY=/etc/web-demo-checker/site-tls/server.key
 Environment=CHECKER_MODE=live
 Environment=CHECKER_TRANSPORT=local
 Restart=on-failure

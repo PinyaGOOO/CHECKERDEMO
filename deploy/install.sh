@@ -7,6 +7,9 @@ BRANCH="${BRANCH:-main}"
 INSTALL_DIR="${INSTALL_DIR:-/opt/web-demo-checker}"
 CONFIG_DIR="${CONFIG_DIR:-/etc/web-demo-checker}"
 PORT="${PORT:-8007}"
+CHECKER_TLS_CERT="${CHECKER_TLS_CERT:-${CONFIG_DIR}/site-tls/server.crt}"
+CHECKER_TLS_KEY="${CHECKER_TLS_KEY:-${CONFIG_DIR}/site-tls/server.key}"
+CHECKER_TLS_CA="${CHECKER_TLS_CA:-${CHECKER_TLS_CERT}}"
 NODE_MAJOR="${NODE_MAJOR:-20}"
 SKIP_PACKAGES="${SKIP_PACKAGES:-0}"
 QGA_GUEST_VMIDS="${QGA_GUEST_VMIDS:-100 104 105 106}"
@@ -19,16 +22,6 @@ SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 
 log() { printf '\n[%s] %s\n' "${SERVICE_NAME}" "$*"; }
 fail() { printf '\n[%s] ERROR: %s\n' "${SERVICE_NAME}" "$*" >&2; exit 1; }
-detect_ip() {
-  local addresses route_address
-  addresses="$(hostname -I 2>/dev/null || true)"
-  if [[ -n "${addresses}" ]]; then
-    printf '%s\n' "${addresses%% *}"
-    return
-  fi
-  route_address="$(ip -4 route get 1.1.1.1 2>/dev/null | awk '{for (i=1; i<=NF; i++) if ($i == "src") {print $(i+1); exit}}' || true)"
-  printf '%s\n' "${route_address}"
-}
 
 select_iso_storage() {
   local status_output choice item index
@@ -133,12 +126,12 @@ if [[ "${SKIP_PACKAGES}" != "1" ]]; then
       # ALT p11 ships a current Node.js as the `node` package. NodeSource's
       # Debian bootstrapper must not be used here: it intentionally rejects ALT.
       apt-get update
-      apt-get install -y ca-certificates curl git tcpdump node npm
+      apt-get install -y ca-certificates openssl curl git tcpdump node npm
       ;;
     debian|ubuntu)
       export DEBIAN_FRONTEND=noninteractive
       apt-get update
-      apt-get install -y ca-certificates curl git tcpdump
+      apt-get install -y ca-certificates openssl curl git tcpdump
 
       installed_major=0
       if command -v node >/dev/null 2>&1; then
@@ -164,6 +157,11 @@ command -v node >/dev/null 2>&1 || fail "Node.js не найден"
 command -v npm >/dev/null 2>&1 || fail "npm не найден"
 node_major="$(node -p 'Number(process.versions.node.split(".")[0])')"
 (( node_major >= NODE_MAJOR )) || fail "требуется Node.js ${NODE_MAJOR}+, установлен $(node --version)"
+
+log "Проверка TLS на единственном порту ${PORT}"
+export CHECKER_TLS_CERT CHECKER_TLS_KEY CHECKER_TLS_CA
+node_ip="$(bash "${SCRIPT_DIR}/ensure-web-tls.sh" "${CHECKER_PUBLIC_IPV4:-}")" || fail "TLS не подготовлен; служба и VM не тронуты"
+site_host="${CHECKER_TLS_NAME:-${node_ip}}"
 
 active_qga="$(QGA_GUEST_VMIDS="${QGA_GUEST_VMIDS}" QGA_RESTART_VMIDS="${QGA_RESTART_VMIDS}" node "${SCRIPT_DIR}/qga-devices.mjs")" || fail "проверка устройств QGA не пройдена"
 need_guest=()
@@ -211,6 +209,8 @@ install -d -m 0700 "${CONFIG_DIR}"
 cat > "${CONFIG_DIR}/checker.env" <<EOF
 NODE_ENV=production
 PORT=${PORT}
+CHECKER_TLS_CERT=${CHECKER_TLS_CERT}
+CHECKER_TLS_KEY=${CHECKER_TLS_KEY}
 CHECKER_MODE=live
 CHECKER_TRANSPORT=local
 EOF
@@ -252,24 +252,25 @@ systemctl enable --now "${SERVICE_NAME}.service"
 systemctl restart "${SERVICE_NAME}.service"
 
 log "Проверка сервиса"
-http_ok=0
+https_ok=0
 for _ in {1..20}; do
-  curl -fsS "http://127.0.0.1:${PORT}/api/health" >/dev/null 2>&1 && http_ok=1 || true
-  if (( http_ok == 1 )); then
+  # Connect locally but verify the same IP/DNS SAN that students visit.
+  body="$(curl --silent --fail --noproxy '*' --max-time 3 --cacert "${CHECKER_TLS_CA}" \
+    --connect-to "${site_host}:${PORT}:127.0.0.1:${PORT}" "https://${site_host}:${PORT}/api/health")" &&
+    printf '%s' "${body}" | node -e 'try {process.exit(JSON.parse(require("node:fs").readFileSync(0)).ok === true ? 0 : 1)} catch {process.exit(1)}' && https_ok=1 || true
+  if (( https_ok == 1 )); then
     break
   fi
   sleep 0.5
 done
 
-if (( http_ok != 1 )); then
+if (( https_ok != 1 )); then
   systemctl --no-pager --full status "${SERVICE_NAME}.service" || true
   journalctl -u "${SERVICE_NAME}.service" -n 50 --no-pager || true
-  fail "не удалось получить ответ от HTTP API чекера"
+  fail "не удалось проверить сертификат и состояние HTTPS API чекера"
 fi
 
-node_ip="$(detect_ip)"
-node_ip="${node_ip:-127.0.0.1}"
 log "Установка завершена"
-printf 'Панель:   http://%s:%s/\n' "${node_ip}" "${PORT}"
+printf 'Панель и консоли: https://%s:%s/\n' "${site_host}" "${PORT}"
 printf 'Статус:  systemctl status %s\n' "${SERVICE_NAME}"
 printf '\nОграничьте доступ к порту %s правилами firewall.\n' "${PORT}"

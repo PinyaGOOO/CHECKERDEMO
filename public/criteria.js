@@ -149,9 +149,10 @@ function card(item) {
       ${item.levels.map((text, level) => `<li><span class="level level-${level}">${level}</span><span>${text}</span></li>`).join("")}
     </ol>
     ${official ? `<div class="official-evidence">
-      <div><strong>Основание оценки</strong><p>${official.evidence}</p></div>
+      <div><strong>Основание оценки</strong><p></p></div>
       <span class="official-total ${official.status}">${official.level == null ? "Итого — не оценено" : `Итого — ${scoreLabel(official.score)}`}</span>
     </div>` : ""}`;
+  if (official) article.querySelector(".official-evidence p").textContent = official.evidence;
   return article;
 }
 

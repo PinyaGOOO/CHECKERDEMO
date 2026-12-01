@@ -1,4 +1,3 @@
-import http from "node:http";
 import { randomUUID } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { extname, join } from "node:path";
@@ -6,20 +5,30 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { pendingAssessment } from "./data/assessment.js";
 import { applyLiveInfrastructure, getInfrastructure, resetInfrastructureCache } from "./services/infrastructure.js";
 import { trafficCapture } from "./services/traffic-capture.js";
+import { createPveConsoleGateway } from "./services/pve-console-gateway.js";
+import { createWebListener } from "./services/web-listener.js";
+import { lastAssessmentStore } from "./services/last-assessment.js";
 
-// Serve only current dashboard assets, even if an upgrade left old console files on disk.
 const publicAssets = new Set([
   "index.html", "app.js", "styles.css", "favicon.svg",
   "criteria.html", "criteria.js", "criteria.css",
-  "simulation.html", "simulation.js", "simulation.css"
+  "simulation.html", "simulation.js", "simulation.css",
+  "consoles.html", "consoles.js", "consoles.css", "console-wire.js"
 ]);
 const root = fileURLToPath(new URL("../public/", import.meta.url));
+const modulesRoot = fileURLToPath(new URL("../node_modules/", import.meta.url));
+const xtermAssets = new Map([
+  ["/vendor/xterm/xterm.css", "@xterm/xterm/css/xterm.css"],
+  ["/vendor/xterm/xterm.mjs", "@xterm/xterm/lib/xterm.mjs"],
+  ["/vendor/xterm/addon-fit.mjs", "@xterm/addon-fit/lib/addon-fit.mjs"]
+]);
 const port = Number(process.env.PORT || 8007);
 
 const types = {
   ".html": "text/html; charset=utf-8",
   ".css": "text/css; charset=utf-8",
   ".js": "text/javascript; charset=utf-8",
+  ".mjs": "text/javascript; charset=utf-8",
   ".svg": "image/svg+xml",
   ".json": "application/json; charset=utf-8"
 };
@@ -66,6 +75,7 @@ function beginRun(runs, execute, invalidate) {
       });
       assessment.lab.checkedAt = new Date().toISOString();
       runs.latest = assessment;
+      runs.store?.save(assessment);
       run.assessment = assessment;
       run.total = run.completed;
       run.status = "completed";
@@ -94,12 +104,20 @@ function runProgress(run) {
 
 async function serveStatic(pathname, response) {
   const requested = pathname === "/" ? "index.html" : pathname.slice(1);
-  if (!publicAssets.has(requested)) return false;
-  const resolved = join(root, requested);
+  let resolved;
+  if (publicAssets.has(requested)) resolved = join(root, requested);
+  else if (xtermAssets.has(pathname)) resolved = join(modulesRoot, xtermAssets.get(pathname));
+  else if (/^\/vendor\/novnc\/(?:core|vendor)\/(?:[A-Za-z0-9_-]+\/)*[A-Za-z0-9_.-]+\.js$/.test(pathname)) {
+    resolved = join(modulesRoot, "@novnc/novnc", pathname.slice("/vendor/novnc/".length));
+  } else return false;
   try {
     const content = await readFile(resolved);
     response.writeHead(200, {
       "Content-Type": types[extname(resolved)] || "application/octet-stream",
+      "X-Content-Type-Options": "nosniff",
+      "Referrer-Policy": "no-referrer",
+      "X-Frame-Options": "SAMEORIGIN",
+      "Content-Security-Policy": "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self'; worker-src 'self' blob:; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'self'",
       "Cache-Control": "no-cache"
     });
     response.end(content);
@@ -109,13 +127,29 @@ async function serveStatic(pathname, response) {
   }
 }
 
-export function createRequestHandler({ execute = applyLiveInfrastructure, invalidate = resetInfrastructureCache } = {}) {
-  const runs = { active: null, latest: null, history: new Map() };
-  return (request, response) => handleRequest(request, response, runs, execute, invalidate);
+export function createRequestHandler({ execute = applyLiveInfrastructure, invalidate = resetInfrastructureCache, makeGateway = createPveConsoleGateway, store = null } = {}) {
+  const runs = { active: null, latest: store?.read() ?? null, store, history: new Map() };
+  const gateway = makeGateway({ assessmentBusy: () => Boolean(runs.active) });
+  const handler = async (request, response) => {
+    try { return await handleRequest(request, response, runs, execute, invalidate, gateway); }
+    catch {
+      if (!response.headersSent) return json(response, 500, { error: "Не удалось выполнить запрос" });
+      response.destroy();
+    }
+  };
+  handler.upgrade = (req, socket, head) => {
+    Promise.resolve().then(() => gateway.upgrade(req, socket, head)).catch(() => socket.destroy());
+  };
+  return handler;
 }
 
-async function handleRequest(request, response, runs, execute, invalidate) {
+async function handleRequest(request, response, runs, execute, invalidate, gateway) {
   const url = new URL(request.url, "http://localhost");
+  if (url.pathname.startsWith("/api/console/")) {
+    if (!request.socket.encrypted) return json(response, 403, { error: "Требуется HTTPS" });
+    if (await gateway.handle(request, response)) return;
+    return json(response, 404, { error: "Not found" });
+  }
 
   if (request.method === "GET" && url.pathname === "/api/health") {
     return json(response, 200, { ok: true, mode: process.env.CHECKER_MODE || "mock", time: new Date().toISOString() });
@@ -153,6 +187,7 @@ async function handleRequest(request, response, runs, execute, invalidate) {
 
   if (request.method === "POST" && url.pathname === "/api/runs") {
     if (runs.active) return json(response, 202, runProgress(runs.active));
+    if (gateway.routerBusy()) return json(response, 409, { error: "Закройте serial-консоль EcoRouter перед запуском проверки" });
     return json(response, 202, runProgress(beginRun(runs, execute, invalidate)));
   }
 
@@ -187,8 +222,11 @@ async function handleRequest(request, response, runs, execute, invalidate) {
 }
 
 if (process.argv[1] && pathToFileURL(process.argv[1]).href === import.meta.url) {
-  http.createServer(createRequestHandler()).listen(port, "0.0.0.0", () => {
-    console.log(`Web Demo Checker: http://localhost:${port}`);
+  const key = await readFile(process.env.CHECKER_TLS_KEY || "/etc/web-demo-checker/site-tls/server.key");
+  const cert = await readFile(process.env.CHECKER_TLS_CERT || "/etc/web-demo-checker/site-tls/server.crt");
+  const handler = createRequestHandler({store:lastAssessmentStore(pendingAssessment().lab.id)});
+  createWebListener({ key, cert, handler, upgrade: handler.upgrade }).listen(port, "0.0.0.0", () => {
+    console.log(`Web Demo Checker: https://localhost:${port}`);
     console.log(`Transport: ${process.env.CHECKER_TRANSPORT || "ssh"}`);
   });
 }
