@@ -11,8 +11,8 @@ CONSOLE_HTTPS_PORT="${CONSOLE_HTTPS_PORT:-8443}"
 NODE_MAJOR="${NODE_MAJOR:-20}"
 SKIP_PACKAGES="${SKIP_PACKAGES:-0}"
 REGENERATE_TLS="${REGENERATE_TLS:-0}"
-LAB_VMIDS="${LAB_VMIDS:-100 101 102 103 104 105 106}"
 QGA_GUEST_VMIDS="${QGA_GUEST_VMIDS:-100 104 105 106}"
+QGA_RESTART_VMIDS="${QGA_RESTART_VMIDS:-}"
 ALT_ISO_NAME="${ALT_ISO_NAME:-alt-server-11.1-x86_64.iso}"
 ALT_ISO_URL="${ALT_ISO_URL:-https://download.basealt.ru/pub/distributions/ALTLinux/p11/images/server/x86_64/${ALT_ISO_NAME}}"
 ALT_ISO_SHA512_URL="${ALT_ISO_SHA512_URL:-https://download.basealt.ru/pub/distributions/ALTLinux/p11/images/server/x86_64/SHA512SUM}"
@@ -97,68 +97,25 @@ download_alt_iso() {
 }
 
 attach_alt_iso_if_needed() {
-  local vmid line volid media_path
-  for vmid in ${QGA_GUEST_VMIDS}; do
-    line="$(qm config "${vmid}" | awk -F': ' '$2 ~ /media=cdrom/ {print $2; exit}')"
+  local vmid line volid media_path config ide2
+  for vmid in "$@"; do
+    [[ "$(qm status "${vmid}")" == "status: running" ]] || fail "VM ${vmid} больше не запущена"
+    config="$(qm config "${vmid}" --current 1)"
+    line="$(awk -F': ' '$2 ~ /media=cdrom/ {print $2; exit}' <<<"${config}")"
     volid="${line%%,*}"
     media_path=""
-    if [[ -n "${volid}" ]]; then media_path="$(pvesm path "${volid}" 2>/dev/null || true)"; fi
+    if [[ -n "${volid}" && "${volid}" != "none" ]]; then media_path="$(pvesm path "${volid}" 2>/dev/null || true)"; fi
     if [[ -n "${media_path}" && -s "${media_path}" ]]; then
       log "VM ${vmid}: используется подключённый ISO ${volid}"
       continue
     fi
+    ide2="$(awk -F': ' '$1 == "ide2" {print $2; exit}' <<<"${config}")"
+    [[ -z "${ide2}" || "${ide2}" == none,media=cdrom* ]] || fail "VM ${vmid}: ide2 занят; установщик не заменит диск или ISO"
+    [[ -z "${volid}" || "${volid}" == "none" ]] || fail "VM ${vmid}: подключённое ISO недоступно; проверьте его вручную"
+    [[ "$(qm config "${vmid}")" == "${config}" ]] || fail "VM ${vmid}: есть pending-изменения; не меняю CD-ROM"
+    [[ -n "${ALT_ISO_VOLID:-}" ]] || download_alt_iso
     log "VM ${vmid}: подключение ${ALT_ISO_VOLID} к ide2"
     qm set "${vmid}" --ide2 "${ALT_ISO_VOLID},media=cdrom"
-  done
-}
-
-qga_enabled_in_config() {
-  local vmid="$1" agent
-  agent="$(qm config "${vmid}" | awk -F': ' '$1 == "agent" {print $2; exit}')"
-  [[ "${agent}" =~ ^1(,|$) || "${agent}" =~ (^|,)enabled=1(,|$) ]]
-}
-
-prepare_qga_devices() {
-  local vmid status
-  local -a vmids=() missing=()
-
-  for vmid in ${LAB_VMIDS}; do
-    [[ "${vmid}" =~ ^[0-9]+$ ]] || fail "некорректный VMID в LAB_VMIDS: ${vmid}"
-    qm status "${vmid}" >/dev/null 2>&1 || fail "VM ${vmid} из LAB_VMIDS не найдена"
-    vmids+=("${vmid}")
-    qga_enabled_in_config "${vmid}" || missing+=("${vmid}")
-  done
-  (( ${#vmids[@]} > 0 )) || fail "LAB_VMIDS не содержит VMID"
-
-  if (( ${#missing[@]} == 0 )); then
-    log "QEMU Guest Agent уже включён в настройках VM ${LAB_VMIDS}"
-    return
-  fi
-
-  log "QEMU Guest Agent выключен у VM: ${missing[*]}"
-  printf '[%s] ВНИМАНИЕ: для применения настройки все VM (%s) будут жёстко остановлены командой qm stop и запущены снова.\n' "${SERVICE_NAME}" "${LAB_VMIDS}"
-
-  for vmid in "${missing[@]}"; do
-    log "Включение QEMU Guest Agent в конфигурации VM ${vmid}"
-    qm set "${vmid}" --agent enabled=1
-  done
-
-  log "Жёсткая остановка VM ${LAB_VMIDS}"
-  for vmid in "${vmids[@]}"; do
-    status="$(qm status "${vmid}" | awk '{print $2}')"
-    if [[ "${status}" == "running" ]]; then
-      qm stop "${vmid}"
-    fi
-  done
-
-  log "Запуск VM ${LAB_VMIDS}"
-  for vmid in "${vmids[@]}"; do
-    qm start "${vmid}"
-  done
-
-  for vmid in "${vmids[@]}"; do
-    status="$(qm status "${vmid}" | awk '{print $2}')"
-    [[ "${status}" == "running" ]] || fail "VM ${vmid} не запустилась после включения QEMU Guest Agent"
   done
 }
 
@@ -168,10 +125,6 @@ command -v qm >/dev/null 2>&1 || fail "qm не найден: установку 
 [[ "${PORT}" =~ ^[0-9]+$ ]] && (( PORT > 0 && PORT < 65536 )) || fail "некорректный PORT"
 [[ "${CONSOLE_HTTPS_PORT}" =~ ^[0-9]+$ ]] && (( CONSOLE_HTTPS_PORT > 0 && CONSOLE_HTTPS_PORT < 65536 )) || fail "некорректный CONSOLE_HTTPS_PORT"
 [[ "${PORT}" != "${CONSOLE_HTTPS_PORT}" ]] || fail "HTTP и HTTPS порты должны различаться"
-
-download_alt_iso
-attach_alt_iso_if_needed
-prepare_qga_devices
 
 if [[ "${SKIP_PACKAGES}" != "1" ]]; then
   log "Установка системных зависимостей"
@@ -216,17 +169,25 @@ command -v npm >/dev/null 2>&1 || fail "npm не найден"
 node_major="$(node -p 'Number(process.versions.node.split(".")[0])')"
 (( node_major >= NODE_MAJOR )) || fail "требуется Node.js ${NODE_MAJOR}+, установлен $(node --version)"
 
-log "Установка QEMU Guest Agent внутри Linux VM ${QGA_GUEST_VMIDS}"
+active_qga="$(QGA_GUEST_VMIDS="${QGA_GUEST_VMIDS}" QGA_RESTART_VMIDS="${QGA_RESTART_VMIDS}" node "${SCRIPT_DIR}/qga-devices.mjs")" || fail "проверка устройств QGA не пройдена"
+need_guest=()
+for vmid in ${active_qga}; do
+  qm guest cmd "${vmid}" ping >/dev/null 2>&1 || need_guest+=("${vmid}")
+done
+if (( ${#need_guest[@]} )); then
+log "Подготовка QEMU Guest Agent в запущенных Linux VM: ${need_guest[*]}"
+attach_alt_iso_if_needed "${need_guest[@]}"
 checker_was_active=0
 if systemctl is-active --quiet "${SERVICE_NAME}.service" 2>/dev/null; then
   checker_was_active=1
   systemctl stop "${SERVICE_NAME}.service"
 fi
-if ! QGA_GUEST_VMIDS="${QGA_GUEST_VMIDS}" node "${SCRIPT_DIR}/bootstrap-qga.mjs"; then
+if ! QGA_GUEST_VMIDS="${need_guest[*]}" node "${SCRIPT_DIR}/bootstrap-qga.mjs"; then
   (( checker_was_active == 0 )) || systemctl start "${SERVICE_NAME}.service" || true
   fail "не удалось подготовить QEMU Guest Agent внутри Linux VM"
 fi
 (( checker_was_active == 0 )) || systemctl start "${SERVICE_NAME}.service"
+fi
 
 log "Установка исходного кода в ${INSTALL_DIR}"
 if [[ -d "${INSTALL_DIR}/.git" ]]; then

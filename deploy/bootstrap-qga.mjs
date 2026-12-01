@@ -5,11 +5,11 @@ import { promisify } from "node:util";
 import { randomBytes } from "node:crypto";
 import { cleanTerminalOutput } from "../src/adapters/ecorouter-serial.js";
 import { parseVmConsoleCredentials } from "../src/adapters/proxmox-ssh.js";
+import { linuxIds } from "./qga-devices.mjs";
 
 const execFileAsync = promisify(execFile);
 const delay = (milliseconds) => new Promise((resolve) => setTimeout(resolve, milliseconds));
-const vmids = (process.env.QGA_GUEST_VMIDS || "100 104 105 106")
-  .trim().split(/\s+/).filter(Boolean).map(Number);
+const vmids = linuxIds(process.env.QGA_GUEST_VMIDS ?? "100 104 105 106").map(Number);
 
 async function qm(...args) {
   const { stdout = "" } = await execFileAsync("qm", args.map(String), { timeout: 20_000, maxBuffer: 2 * 1024 * 1024 });
@@ -72,6 +72,9 @@ async function openRootSerial(vmid, credentials) {
 }
 
 async function installAgent(vmid) {
+  const status=(await qm("status",vmid)).trim();
+  if (status==="status: stopped") { console.log(`[qga] VM ${vmid}: выключена, пропускаем`); return; }
+  if (status!=="status: running") throw Error(`VM ${vmid}: не находится в состоянии running`);
   if (await qgaAvailable(vmid)) {
     console.log(`[qga] VM ${vmid}: агент уже отвечает`);
     return;
@@ -127,10 +130,6 @@ async function installAgent(vmid) {
     await delay(500);
   }
   throw new Error(`VM ${vmid}: пакет установлен, но QGA не ответил`);
-}
-
-if (!vmids.length || vmids.some((vmid) => !Number.isInteger(vmid) || vmid < 100)) {
-  throw new Error("QGA_GUEST_VMIDS содержит некорректный VMID");
 }
 
 for (const vmid of vmids) await installAgent(vmid);

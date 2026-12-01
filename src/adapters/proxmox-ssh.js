@@ -36,12 +36,23 @@ export class ProxmoxSshAdapter {
     const args = this.transport === "local"
       ? ["-lc", command]
       : ["-o", "BatchMode=yes", "-o", "ConnectTimeout=5", this.alias, command];
-    const { stdout } = await execFileAsync(executable, args, {
-      timeout: this.timeout,
-      windowsHide: true,
-      maxBuffer: 2 * 1024 * 1024
-    });
-    return stdout.trim();
+    try {
+      const { stdout } = await execFileAsync(executable, args, {
+        timeout: this.timeout,
+        windowsHide: true,
+        maxBuffer: 2 * 1024 * 1024
+      });
+      return stdout.trim();
+    } catch (error) {
+      // execFile's default message includes the complete command (sometimes guest credentials).
+      const detail = String(error.stderr || "");
+      if (/no qemu guest agent configured/i.test(detail))
+        throw new Error("В Proxmox не настроен канал Guest Agent для VM (serial0 — отдельное устройство)");
+      if (/guest agent is not running/i.test(detail))
+        throw new Error("Guest Agent не отвечает: проверьте канал работающей VM и службу qemu-guest-agent в госте");
+      if (error.killed || error.code === "ETIMEDOUT") throw new Error("Истекло время ожидания ответа Proxmox");
+      throw new Error(`Proxmox не выполнил запрос (код ${error.code ?? "неизвестен"})`);
+    }
   }
 
   async inventory() {
@@ -77,7 +88,11 @@ export class ProxmoxSshAdapter {
     const allowed = new Set(["ping", "get-host-name", "network-get-interfaces", "get-osinfo"]);
     if (!allowed.has(command)) throw new TypeError(`Unsupported guest command: ${command}`);
     const output = await this.execute(`qm guest cmd ${vmid} ${command}`);
-    return output ? JSON.parse(output) : { ok: true };
+    if (!output && command !== "ping") throw new Error("Guest Agent не вернул запрошенные данные");
+    const result = output ? JSON.parse(output) : { ok: true };
+    if (command === "get-host-name" && !result?.["host-name"]) throw new Error("Guest Agent не вернул имя узла");
+    if (command === "network-get-interfaces" && !Array.isArray(result)) throw new Error("Guest Agent не вернул список интерфейсов");
+    return result;
   }
 
   async guestExec(vmid, path, args = []) {
@@ -87,7 +102,12 @@ export class ProxmoxSshAdapter {
       .map(shellQuote)
       .join(" ");
     const output = await this.execute(command);
-    return JSON.parse(output);
+    const result = JSON.parse(output);
+    if (!(result?.exited === true || result?.exited === 1) || result.signal != null ||
+        !Number.isInteger(result.exitcode ?? result["exit-code"])) {
+      throw new Error("Guest Agent не подтвердил завершение команды; результат не оценён");
+    }
+    return result;
   }
 
   async vmConsoleCredentials(vmid, { preferredUsername = null } = {}) {

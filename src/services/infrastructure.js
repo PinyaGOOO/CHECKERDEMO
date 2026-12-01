@@ -33,9 +33,8 @@ export async function applyLiveInfrastructure(assessment, { report = () => {} } 
     const byVmid = new Map(infrastructure.vms.map((vm) => [vm.vmid, vm]));
     for (const device of assessment.devices) {
       const vm = byVmid.get(device.vmid);
-      if (!vm) continue;
-      device.state = vm.status;
-      device.live = vm;
+      device.state = vm?.status ?? "unknown";
+      device.live = vm ?? null;
       for (const check of device.checks) {
         check.status = "unknown";
         check.score = 0;
@@ -73,12 +72,9 @@ export async function applyLiveInfrastructure(assessment, { report = () => {} } 
     recalculateDeviceScores(assessment);
     applyOfficialAssessment(assessment);
   } catch (error) {
-    assessment.lab.mode = "mock";
-    assessment.lab.connection = {
-      ok: false,
-      source: "mock-fallback",
-      message: error.code === "ETIMEDOUT" ? "SSH timeout" : error.message
-    };
+    // The sample snapshot is a template, never evidence for a real assessment.
+    // Let the run fail without replacing the last completed result.
+    throw new Error(`Проверка не завершена: ${error.message}`, { cause: error });
   }
   return assessment;
 }

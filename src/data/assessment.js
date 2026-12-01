@@ -86,3 +86,19 @@ export const assessment = {
 export function snapshot() {
   return structuredClone(assessment);
 }
+
+// Keep the catalogue (IDs, titles and weights), never a demonstration result.
+export function pendingAssessment() {
+  const pending = snapshot();
+  Object.assign(pending.lab, { mode: "pending", startedAt: null, checkedAt: null, connection: null });
+  for (const device of pending.devices) {
+    Object.assign(device, { state: "unknown", score: null, assessedMaxScore: 0, checkMode: "pending" });
+    for (const check of device.checks) {
+      Object.assign(check, {
+        status: "unknown", source: "pending", score: null,
+        evidence: "Проверка ещё не запускалась", duration: null
+      });
+    }
+  }
+  return pending;
+}

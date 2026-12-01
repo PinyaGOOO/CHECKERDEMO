@@ -3,10 +3,11 @@ const $ = (selector) => document.querySelector(selector);
 $("#console-center-link").href = `https://${location.hostname}:8443/consoles.html`;
 
 function deviceStatus(device) {
+  if (device.state === "unknown") return "unknown";
   if (device.state !== "running") return "offline";
   if (device.checks.some((check) => check.status === "fail")) return "fail";
   if (device.checks.some((check) => check.status === "warning")) return "warning";
-  if (device.checks.every((check) => check.status === "unknown")) return "unknown";
+  if (!device.checks.length || device.checks.some((check) => check.status === "unknown")) return "unknown";
   return "pass";
 }
 
@@ -20,6 +21,7 @@ function statusMeta(status) {
 }
 
 function formatDate(value) {
+  if (!value) return "Не запускалась";
   const date = new Date(value);
   return new Intl.DateTimeFormat("ru-RU", { hour: "2-digit", minute: "2-digit", day: "2-digit", month: "short" }).format(date);
 }
@@ -33,28 +35,31 @@ function renderSummary() {
   const checks = devices.flatMap((device) => device.checks);
   const official = state.assessment.official;
   const summaryChecks = official?.criteria || checks;
-  const score = official?.score ?? checks.filter((check) => check.source === "live").reduce((sum, check) => sum + check.score, 0);
-  const max = official?.maxScore ?? checks.filter((check) => check.source === "live").reduce((sum, check) => sum + check.maxScore, 0);
-  const percent = max ? Math.round(score / max * 100) : 0;
+  const pending = lab.mode === "pending";
+  const evaluated = checks.filter((check) => check.source === "live" && check.status !== "unknown");
+  const hasScore = !pending && (official ? official.evaluatedCount > 0 : evaluated.length > 0);
+  const score = official?.score ?? evaluated.reduce((sum, check) => sum + check.score, 0);
+  const max = official?.maxScore ?? evaluated.reduce((sum, check) => sum + check.maxScore, 0);
+  const percent = hasScore && max ? Math.round(score / max * 100) : null;
 
   $("#lab-title").textContent = lab.title;
   $("#lab-subtitle").textContent = lab.subtitle;
   const live = lab.connection?.ok;
-  $("#connection-label").textContent = live ? `${lab.connection.node} · SSH` : "Mock fallback";
+  $("#connection-label").textContent = live ? lab.connection.node : pending ? "Ожидает запуска" : "Нет соединения";
   $("#connection-dot").classList.toggle("offline", !live);
-  $("#data-mode").textContent = live ? "Live-инвентарь · mock отключён" : "Автономный mock-режим";
+  $("#data-mode").textContent = live ? "Данные Proxmox" : pending ? "Ещё не проверено" : "Данные недоступны";
   $("#data-mode").classList.toggle("mock", !live);
   $("#checked-at").textContent = formatDate(lab.checkedAt);
-  $("#score-value").textContent = formatScore(score);
-  $("#score-max").textContent = `/ ${max}`;
-  $("#score-percent").textContent = `${percent}%`;
-  $("#score-ring").style.setProperty("--score", percent);
-  $("#score-caption").textContent = official ? `${official.evaluatedCount} из ${official.criteria.length} официальных критериев оценено` : "Официальный расчёт недоступен";
+  $("#score-value").textContent = hasScore ? formatScore(score) : "—";
+  $("#score-max").textContent = max ? `/ ${max}` : "";
+  $("#score-percent").textContent = percent == null ? "—" : `${percent}%`;
+  $("#score-ring").style.setProperty("--score", percent || 0);
+  $("#score-caption").textContent = pending ? "Запустите проверку, чтобы получить результат" : official ? `${official.evaluatedCount} из ${official.criteria.length} официальных критериев оценено` : "Официальный расчёт недоступен";
   $("#passed-count").textContent = summaryChecks.filter((check) => check.status === "pass").length;
   $("#warning-count").textContent = summaryChecks.filter((check) => check.status === "warning").length;
   $("#failed-count").textContent = summaryChecks.filter((check) => check.status === "fail").length;
   $("#unknown-count").textContent = summaryChecks.filter((check) => check.status === "unknown").length;
-  $("#online-count").textContent = `${devices.filter((device) => device.state === "running").length}/${devices.length} online`;
+  $("#online-count").textContent = pending ? "—" : `${devices.filter((device) => device.state === "running").length}/${devices.length} online`;
 }
 
 function renderDevices() {
@@ -70,7 +75,7 @@ function renderDevices() {
     row.innerHTML = `
       <span class="device-icon" style="border-color:${device.color}"></span>
       <span class="device-copy"><strong>${device.vmid} · ${device.name}</strong></span>
-      <span class="device-result">${passed}/${device.checks.length}<i class="${status}"></i></span>`;
+      <span class="device-result">${device.checks.some((check) => check.status !== "unknown") ? `${passed}/${device.checks.length}` : "—"}<i class="${status}"></i></span>`;
     row.addEventListener("click", () => selectDevice(device.id));
     list.append(row);
   }
@@ -83,9 +88,9 @@ function renderDetail() {
   $("#detail-content").hidden = false;
   $("#device-name").textContent = `${device.vmid} · ${device.name}`;
   $("#device-role").textContent = device.role;
-  $("#device-state").textContent = device.state.toUpperCase();
+  $("#device-state").textContent = device.state === "unknown" ? "НЕИЗВЕСТНО" : device.state.toUpperCase();
   $("#device-state").classList.toggle("stopped", device.state !== "running");
-  $("#device-score").textContent = device.checks.filter((check) => check.status === "pass").length;
+  $("#device-score").textContent = device.checks.some((check) => check.status !== "unknown") ? device.checks.filter((check) => check.status === "pass").length : "—";
   $("#device-max").textContent = ` / ${device.checks.length}`;
   $("#device-glyph").style.color = device.color;
   $("#check-total").textContent = `${device.checks.length} критериев`;
@@ -103,7 +108,8 @@ function renderDetail() {
         <span class="check-score">${meta.label}</span>
         <span class="expand-icon">⌄</span>
       </button>
-      <div class="evidence"><div><span class="evidence-label">Evidence</span><p>${check.evidence}</p></div><span class="duration">${check.duration == null ? "—" : `${check.duration} ms`}</span></div>`;
+      <div class="evidence"><div><span class="evidence-label">Evidence</span><p></p></div><span class="duration">${check.duration == null ? "—" : `${check.duration} ms`}</span></div>`;
+    item.querySelector(".evidence p").textContent = check.evidence;
     item.querySelector("button").addEventListener("click", (event) => {
       item.classList.toggle("open");
       event.currentTarget.setAttribute("aria-expanded", item.classList.contains("open"));
@@ -126,12 +132,17 @@ function showToast(message) {
 }
 
 function setRunProgress(completed, total, message) {
-  const safeTotal = total || 1;
-  const percent = Math.min(100, Math.round(completed / safeTotal * 100));
-  $("#run-progress-value").textContent = `${completed} / ${total}`;
-  $("#run-progress-bar").style.width = `${percent}%`;
-  $(".progress-track").setAttribute("aria-valuemax", total);
-  $(".progress-track").setAttribute("aria-valuenow", completed);
+  const track = $(".progress-track");
+  track.hidden = total == null;
+  $("#run-progress-value").textContent = total == null ? `Обработано: ${completed}` : `${completed} / ${total}`;
+  $("#run-progress-bar").style.width = total == null ? "0%" : `${total ? Math.min(100, Math.round(completed / total * 100)) : 100}%`;
+  if (total == null) {
+    track.removeAttribute("aria-valuemax");
+    track.removeAttribute("aria-valuenow");
+  } else {
+    track.setAttribute("aria-valuemax", Math.max(1, total));
+    track.setAttribute("aria-valuenow", completed);
+  }
   if (message) $("#run-status").textContent = message;
 }
 
@@ -179,7 +190,7 @@ function waitForRun(run) {
   });
 }
 
-async function runAssessment() {
+async function runAssessment(existing = null) {
   if (state.running) return;
   state.running = true;
   const button = $("#run-button");
@@ -190,25 +201,26 @@ async function runAssessment() {
   monitor.hidden = false;
   monitor.className = "run-monitor";
   $("#command-log").innerHTML = "";
-  setRunProgress(0, 27, "Подготовка проверки…");
+  setRunProgress(existing?.completed ?? 0, existing?.total ?? null, "Подготовка проверки…");
   monitor.scrollIntoView({ behavior: "smooth", block: "nearest" });
 
   try {
-    const started = await fetch("/api/runs", { method: "POST" }).then((response) => {
-      if (!response.ok) throw new Error(`HTTP ${response.status}`);
-      return response.json();
+    const started = existing || await fetch("/api/runs", { method: "POST" }).then(async (response) => {
+      const body = await response.json();
+      if (!response.ok) throw new Error(body.error || `HTTP ${response.status}`);
+      return body;
     });
-    setRunProgress(0, started.total, "Проверяем инфраструктуру…");
+    setRunProgress(started.completed, started.total, "Проверяем инфраструктуру…");
     state.assessment = await waitForRun(started);
     renderSummary();
     renderDevices();
     renderDetail();
     monitor.classList.add("completed");
-    setRunProgress(started.total, started.total, "Проверка завершена");
+    $("#run-status").textContent = "Проверка завершена";
     showToast("Проверка завершена · результаты обновлены");
   } catch (error) {
     monitor.classList.add("failed");
-    $("#run-status").textContent = "Проверка прервана";
+    $("#run-status").textContent = error.message;
     showToast(`Не удалось запустить проверку: ${error.message}`);
   } finally {
     state.running = false;
@@ -227,12 +239,13 @@ async function init() {
     renderSummary();
     renderDevices();
     renderDetail();
+    if (state.assessment.activeRun) await runAssessment(state.assessment.activeRun);
   } catch (error) {
     $("#lab-title").textContent = "Сервис недоступен";
     $("#lab-subtitle").textContent = error.message;
   }
 }
 
-$("#run-button").addEventListener("click", runAssessment);
+$("#run-button").addEventListener("click", () => runAssessment());
 $("#clear-log").addEventListener("click", () => { $("#command-log").innerHTML = ""; });
 init();

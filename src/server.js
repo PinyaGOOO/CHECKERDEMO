@@ -1,15 +1,15 @@
 import http from "node:http";
 import https from "node:https";
+import { randomUUID } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { extname, join, normalize } from "node:path";
-import { fileURLToPath } from "node:url";
-import { snapshot } from "./data/assessment.js";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import { pendingAssessment } from "./data/assessment.js";
 import { applyLiveInfrastructure, getInfrastructure, resetInfrastructureCache } from "./services/infrastructure.js";
 import { trafficCapture } from "./services/traffic-capture.js";
 import { consoleCenter } from "./services/console-center.js";
 import { createSession, sessionCookie, sessionFromRequest } from "./services/console-auth.js";
-import { attachVncWebSocket } from "./services/vnc-websocket.js";
 
 const root = fileURLToPath(new URL("../public/", import.meta.url));
 const novncRoot = fileURLToPath(new URL("../node_modules/@novnc/novnc/", import.meta.url));
@@ -20,9 +20,7 @@ const vendorFiles = new Map([
 ]);
 const port = Number(process.env.PORT || 8007);
 const consolePort = Number(process.env.CONSOLE_HTTPS_PORT || 8443);
-const runs = new Map();
-let latestAssessment = null;
-const assessmentCheckTotal = 54;
+const routerVmids = [101, 102];
 
 const types = {
   ".html": "text/html; charset=utf-8",
@@ -59,41 +57,35 @@ function publishRunEvent(run, payload) {
   return event;
 }
 
-function beginRun() {
+function beginRun(runs, execute, invalidate) {
   const run = {
-    id: `run-${Date.now()}`,
+    id: `run-${randomUUID()}`,
     status: "running",
     startedAt: new Date().toISOString(),
     completed: 0,
-    total: assessmentCheckTotal,
+    total: null, // Only executed checks count; SSH and local runs differ.
     events: [],
     clients: new Set(),
     assessment: null
   };
-  runs.set(run.id, run);
+  runs.history.set(run.id, run);
+  runs.active = run; // Reserve both router consoles before yielding.
 
   queueMicrotask(async () => {
     try {
-      const disconnected = await consoleCenter.resetConnections();
-      publishRunEvent(run, {
-        type: "command",
-        completed: run.completed,
-        total: run.total,
-        command: "release serial consoles",
-        message: disconnected
-          ? `Перед проверкой отключено консольных подключений: ${disconnected}`
-          : "Serial-консоли свободны, активных подключений нет"
-      });
-      const assessment = await applyLiveInfrastructure(snapshot(), {
+      invalidate();
+      const base = pendingAssessment();
+      base.lab.startedAt = run.startedAt;
+      const assessment = await execute(base, {
         report(entry) {
-          if (entry.kind === "result") run.completed = Math.min(run.total, run.completed + 1);
+          if (entry.kind === "result") run.completed++;
           publishRunEvent(run, { type: entry.kind, completed: run.completed, total: run.total, ...entry });
         }
       });
       assessment.lab.checkedAt = new Date().toISOString();
-      latestAssessment = assessment;
+      runs.latest = assessment;
       run.assessment = assessment;
-      run.completed = run.total;
+      run.total = run.completed;
       run.status = "completed";
       run.completedAt = new Date().toISOString();
       publishRunEvent(run, { type: "complete", completed: run.total, total: run.total, assessment });
@@ -103,13 +95,19 @@ function beginRun() {
       run.error = error.message;
       publishRunEvent(run, { type: "error", completed: run.completed, total: run.total, message: error.message });
     } finally {
+      runs.active = null;
       for (const client of run.clients) client.end();
       run.clients.clear();
     }
   });
 
-  while (runs.size > 20) runs.delete(runs.keys().next().value);
+  while (runs.history.size > 20) runs.history.delete(runs.history.keys().next().value);
   return run;
+}
+
+function runProgress(run) {
+  const { id, status, startedAt, completed, total } = run;
+  return { id, status, startedAt, completed, total };
 }
 
 async function serveStatic(pathname, response) {
@@ -148,7 +146,12 @@ async function serveVendor(pathname, response) {
   }
 }
 
-async function handleRequest(request, response) {
+export function createRequestHandler({ execute = applyLiveInfrastructure, invalidate = resetInfrastructureCache, consoles = consoleCenter } = {}) {
+  const runs = { active: null, latest: null, history: new Map() };
+  return (request, response) => handleRequest(request, response, runs, execute, invalidate, consoles);
+}
+
+async function handleRequest(request, response, runs, execute, invalidate, consoles) {
   const secure = Boolean(request.socket.encrypted);
   const url = new URL(request.url, `${secure ? "https" : "http"}://${request.headers.host || "localhost"}`);
 
@@ -174,8 +177,8 @@ async function handleRequest(request, response) {
     if (request.method === "GET" && url.pathname === "/api/console/events") {
       response.writeHead(200, { "Content-Type": "text/event-stream; charset=utf-8", "Cache-Control": "no-cache, no-transform", Connection: "keep-alive" });
       response.write(": connected\n\n");
-      consoleCenter.addClient(session.token, response);
-      request.on("close", () => consoleCenter.removeClient(session.token, response));
+      consoles.addClient(session.token, response);
+      request.on("close", () => consoles.removeClient(session.token, response));
       return;
     }
 
@@ -183,17 +186,21 @@ async function handleRequest(request, response) {
     if (request.method === "POST" && match) {
       const vmid = Number(match[1]);
       try {
-        if (match[2] === "connect") await consoleCenter.connect(session.token, vmid);
+        if (routerVmids.includes(vmid) && runs.active && match[2] !== "disconnect") {
+          return json(response, 409, { error: `Serial VM ${vmid} занята автопроверкой. Дождитесь завершения.` });
+        }
+        // connect() takes its lock synchronously, before its first await.
+        if (match[2] === "connect") await consoles.connect(session.token, vmid);
         if (match[2] === "input") {
           const { command, data, raw } = await readJson(request);
-          await consoleCenter.input(session.token, vmid, raw ? data : command, { raw: Boolean(raw) });
+          await consoles.input(session.token, vmid, raw ? data : command, { raw: Boolean(raw) });
         }
-        if (match[2] === "interrupt") await consoleCenter.interrupt(session.token, vmid);
+        if (match[2] === "interrupt") await consoles.interrupt(session.token, vmid);
         if (match[2] === "resize") {
           const { cols, rows } = await readJson(request);
-          consoleCenter.resize(session.token, vmid, cols, rows);
+          consoles.resize(session.token, vmid, cols, rows);
         }
-        if (match[2] === "disconnect") await consoleCenter.disconnect(session.token, vmid);
+        if (match[2] === "disconnect") await consoles.disconnect(session.token, vmid);
         return json(response, 200, { ok: true });
       } catch (error) {
         return json(response, 400, { error: error.message });
@@ -207,14 +214,12 @@ async function handleRequest(request, response) {
   }
 
   if (request.method === "GET" && url.pathname === "/api/assessment") {
-    await consoleCenter.resetConnections();
-    latestAssessment = await applyLiveInfrastructure(snapshot());
-    return json(response, 200, latestAssessment);
+    return json(response, 200, { ...(runs.latest || pendingAssessment()), activeRun: runs.active && runProgress(runs.active) });
   }
 
   if (request.method === "GET" && url.pathname === "/api/official") {
-    if (!latestAssessment?.official) return json(response, 404, { error: "Сначала запустите проверку" });
-    return json(response, 200, latestAssessment.official);
+    if (!runs.latest?.official) return json(response, 404, { error: "Сначала запустите проверку" });
+    return json(response, 200, runs.latest.official);
   }
 
   if (request.method === "GET" && url.pathname === "/api/infrastructure") {
@@ -239,14 +244,15 @@ async function handleRequest(request, response) {
   }
 
   if (request.method === "POST" && url.pathname === "/api/runs") {
-    resetInfrastructureCache();
-    const run = beginRun();
-    return json(response, 202, { id: run.id, status: run.status, startedAt: run.startedAt, completed: 0, total: run.total });
+    if (runs.active) return json(response, 202, runProgress(runs.active));
+    const busy = routerVmids.filter((vmid) => consoles.locks.has(vmid));
+    if (busy.length) return json(response, 409, { error: `Открыта веб-консоль serial VM ${busy.join(", ")}. Закройте её и повторите проверку.` });
+    return json(response, 202, runProgress(beginRun(runs, execute, invalidate)));
   }
 
   const runMatch = url.pathname.match(/^\/api\/runs\/([^/]+)(\/events)?$/);
   if (request.method === "GET" && runMatch) {
-    const run = runs.get(runMatch[1]);
+    const run = runs.history.get(runMatch[1]);
     if (!run) return json(response, 404, { error: "Run not found" });
     if (runMatch[2] === "/events") {
       response.writeHead(200, {
@@ -275,21 +281,25 @@ async function handleRequest(request, response) {
   json(response, 404, { error: "Not found" });
 }
 
-const server = http.createServer(handleRequest);
+if (process.argv[1] && pathToFileURL(process.argv[1]).href === import.meta.url) await startServers();
 
-server.listen(port, "0.0.0.0", () => {
-  console.log(`Web Demo Checker: http://localhost:${port}`);
-  console.log(`Transport: ${process.env.CHECKER_TRANSPORT || "ssh"}`);
-});
-
-const tlsKey = process.env.CONSOLE_TLS_KEY || "/etc/web-demo-checker/tls.key";
-const tlsCert = process.env.CONSOLE_TLS_CERT || "/etc/web-demo-checker/tls.crt";
-if (existsSync(tlsKey) && existsSync(tlsCert)) {
-  const consoleServer = https.createServer({ key: readFileSync(tlsKey), cert: readFileSync(tlsCert) }, handleRequest);
-  attachVncWebSocket(consoleServer, sessionFromRequest);
-  consoleServer.listen(consolePort, "0.0.0.0", () => {
-    console.log(`Console Center: https://localhost:${consolePort}`);
+async function startServers() {
+  const handle = createRequestHandler();
+  http.createServer(handle).listen(port, "0.0.0.0", () => {
+    console.log(`Web Demo Checker: http://localhost:${port}`);
+    console.log(`Transport: ${process.env.CHECKER_TRANSPORT || "ssh"}`);
   });
-} else {
-  console.warn(`Console Center disabled: TLS certificate not found at ${tlsCert}`);
+
+  const tlsKey = process.env.CONSOLE_TLS_KEY || "/etc/web-demo-checker/tls.key";
+  const tlsCert = process.env.CONSOLE_TLS_CERT || "/etc/web-demo-checker/tls.crt";
+  if (existsSync(tlsKey) && existsSync(tlsCert)) {
+    const { attachVncWebSocket } = await import("./services/vnc-websocket.js");
+    const consoleServer = https.createServer({ key: readFileSync(tlsKey), cert: readFileSync(tlsCert) }, handle);
+    attachVncWebSocket(consoleServer, sessionFromRequest);
+    consoleServer.listen(consolePort, "0.0.0.0", () => {
+      console.log(`Console Center: https://localhost:${consolePort}`);
+    });
+  } else {
+    console.warn(`Console Center disabled: TLS certificate not found at ${tlsCert}`);
+  }
 }

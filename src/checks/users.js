@@ -1,7 +1,3 @@
-function outputOf(result) {
-  return `${result["out-data"] || ""}${result["err-data"] || ""}`;
-}
-
 function errorSummary(error) {
   return String(error.stderr || error.message || error).trim().split(/\r?\n/)[0];
 }
@@ -60,12 +56,18 @@ async function collectLinuxUser(vmid, adapter, report) {
       "groups=$(id -nG sshuser 2>/dev/null || true)",
       "hash=$(getent shadow sshuser 2>/dev/null | cut -d: -f2)",
       "password=no",
-      "if test -n \"$hash\" && test \"$hash\" != '!' && test \"$hash\" != '*'; then HASH=\"$hash\" perl -e 'exit(crypt(\"P@ssw0rd\", $ENV{HASH}) eq $ENV{HASH} ? 0 : 1)' 2>/dev/null && password=yes; fi",
+      // q{} keeps the rubric's literal @ intact; a Perl double-quoted string interpolates it.
+      "if test -n \"$hash\" && test \"$hash\" != '!' && test \"$hash\" != '*'; then command -v perl >/dev/null || exit 2; HASH=\"$hash\" perl -e 'exit(crypt(q{P@ssw0rd}, $ENV{HASH}) eq $ENV{HASH} ? 0 : 1)' 2>/dev/null && password=yes; fi",
       "sudo_ok=no",
       "runuser -u sshuser -- sudo -n true >/dev/null 2>&1 && sudo_ok=yes",
       "printf 'UID=%s\\nGROUPS=%s\\nPASSWORD=%s\\nSUDO=%s\\n' \"$uid\" \"$groups\" \"$password\" \"$sudo_ok\""
     ].join("; ");
-    const output = outputOf(await adapter.guestExec(vmid, "/bin/sh", ["-lc", script]));
+    const response = await adapter.guestExec(vmid, "/bin/sh", ["-lc", script]);
+    const output = response["out-data"] || "";
+    if ((response.exitcode ?? response["exit-code"]) !== 0 || !/^UID=\d*$/m.test(output) ||
+        !/^PASSWORD=(?:yes|no)$/m.test(output) || !/^SUDO=(?:yes|no)$/m.test(output)) {
+      throw new Error("Гостевая система не вернула полный результат проверки учётной записи");
+    }
     return {
       uid: Number(output.match(/^UID=(\d+)/m)?.[1] || 0),
       password: /^PASSWORD=yes$/m.test(output),
@@ -115,10 +117,14 @@ export async function applyUserChecks(assessment, adapter, serial, report = () =
       const configUser = parseEcoRouterUser(config, "net_admin");
       const localDb = await serial.getUsersLocalDb(vmid, credentials);
       const localUser = parseEcoRouterLocalUser(localDb, "net_admin");
-      // Some EcoRouter builds omit local accounts from the generic running-config.
-      // A successful login at the privileged # prompt proves the account, password
-      // and admin role without exposing secrets in the assessment log.
-      const login = await serial.testCredentials(
+      // Different releases may omit accounts from running-config. Only a
+      // recognizable, complete local database can prove that a user is absent.
+      if (!localUser && !configUser && !/^\s*User:\s*\S+/im.test(localDb)) {
+        throw new Error("Формат вывода локальной БД EcoRouter не подтверждён");
+      }
+      const userExists = Boolean(localUser || configUser);
+      // Do not attempt a login for an account which is known not to exist.
+      const login = userExists && await serial.testCredentials(
         vmid,
         { username: "net_admin", password: "P@ssw0rd" }
       );

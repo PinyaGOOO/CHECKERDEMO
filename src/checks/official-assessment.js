@@ -93,7 +93,7 @@ function evaluateCriterion(code, checks) {
     const ids = ["hq-dhcp-server", "cli-address", "cli-domain-search"];
     if (allPass(checks, ids)) return result(2, "DHCP-сервер и параметры клиента полностью соответствуют заданию", ids);
     const server = checks.get("hq-dhcp-server");
-    const configured = server && !/server=не найден/i.test(server.evidence || "");
+    const configured = server && server.status !== "unknown" && /\bserver=\d+\b/i.test(server.evidence || "");
     if (configured) return result(1, `DHCP настроен, но параметры содержат ошибки · ${server.evidence}`, ids);
     if (anyUnavailable(checks, ids)) return result(null, `Недостаточно данных · ${compactEvidence(checks, ids)}`, ids);
     return result(0, "DHCP-сервер на HQ-RTR не обнаружен", ids);
@@ -102,7 +102,8 @@ function evaluateCriterion(code, checks) {
   if (code === "1.6") {
     const ids = ["hq-tunnel", "br-tunnel"];
     if (allPass(checks, ids)) return result(2, "Туннель HQ-BR настроен с обеих сторон и работает", ids);
-    const detected = ids.some((id) => checks.get(id) && !/туннель не найден/i.test(checks.get(id).evidence || ""));
+    const detected = ids.some((id) => statusOf(checks, id) === "pass" ||
+      (statusOf(checks, id) === "fail" && /\btunnel=\d+\./i.test(checks.get(id)?.evidence || "")));
     if (detected) return result(1, `Туннель обнаружен, но работает с ошибками · ${compactEvidence(checks, ids)}`, ids);
     if (anyUnavailable(checks, ids)) return result(null, `Недостаточно данных · ${compactEvidence(checks, ids)}`, ids);
     return result(0, "Туннель не обнаружен", ids);
