@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { snapshot } from "../src/data/assessment.js";
+import { pendingAssessment, snapshot } from "../src/data/assessment.js";
 import { ProxmoxSshAdapter, parseVmConsoleCredentials } from "../src/adapters/proxmox-ssh.js";
 import { applyCheckResults, collectHqServerChecks } from "../src/checks/hq-server.js";
 import { applyHostnameChecks, parseEcoRouterDomain, recalculateDeviceScores } from "../src/checks/hostnames.js";
@@ -8,7 +8,7 @@ import { EcoRouterSerialAdapter, parseEcoRouterHostname, parseEcoRouterLogin } f
 import { applyTopologyNetworkChecks, ipv4Addresses, routeGateway, parseEcoRouterInterfaces, isPrivateIpv4, isUsableHost, sameSubnet, rangesOverlap } from "../src/checks/basic-network.js";
 import { hasMasquerade, te0BindingValid, networkCidr } from "../src/checks/internet-access.js";
 import { parseOspfState, parseTunnel, parseVlanTrunks, parseVmNics } from "../src/checks/ecorouter-routing.js";
-import { parseClientDhcp, parseDhcpServerConfig, parseResolvSearch } from "../src/checks/dhcp-timezone.js";
+import { applyDhcpAndTimezoneChecks, parseClientDhcp, parseDhcpServerConfig, parseResolvSearch } from "../src/checks/dhcp-timezone.js";
 import { parseEcoRouterUser, parseEcoRouterLocalUser } from "../src/checks/users.js";
 import { applyOfficialAssessment, officialCriterionDefinitions } from "../src/checks/official-assessment.js";
 import { parseSshAssessment } from "../src/checks/ssh.js";
@@ -73,13 +73,15 @@ test("HQ-SRV live checks calculate partial score from guest data", async () => {
 });
 
 test("hostname checks compare case-insensitively and preserve unavailable state", async () => {
-  const data = snapshot();
+  const data = pendingAssessment();
   data.devices.forEach((device) => {
     device.state = "running";
     device.checks.forEach((check) => Object.assign(check, { status: "unknown", score: 0, source: "pending" }));
   });
+  const queried = new Set();
   const fakeAdapter = {
     async guestCommand(vmid, command) {
+      queried.add(vmid);
       if (vmid !== 100) throw new Error("QEMU guest agent is not running");
       return command === "ping" ? { ok: true } : { "host-name": "isp" };
     }
@@ -87,11 +89,16 @@ test("hostname checks compare case-insensitively and preserve unavailable state"
   await applyHostnameChecks(data, fakeAdapter);
   recalculateDeviceScores(data);
   const isp = data.devices.find((device) => device.vmid === 100);
-  const unavailable = data.devices.find((device) => device.vmid === 103);
+  const firewall = data.devices.find((device) => device.vmid === 103);
+  const unavailable = data.devices.find((device) => device.vmid === 104);
   assert.equal(isp.checks.find((check) => check.id === "isp-hostname").status, "pass");
   assert.equal(isp.assessedMaxScore, 1);
-  assert.equal(unavailable.checks.find((check) => check.id === "fw-hostname").source, "unavailable");
+  assert.equal(unavailable.checks.find((check) => check.id === "hqsrv-hostname").source, "unavailable");
   assert.equal(unavailable.assessedMaxScore, 0);
+  assert.ok(!queried.has(103));
+  assert.deepEqual(firewall.checks, []);
+  assert.equal(firewall.checkMode, "not-applicable");
+  assert.equal(firewall.score, null);
 });
 
 test("EcoRouter serial output parser extracts hostname", () => {
@@ -319,6 +326,41 @@ IP4.DOMAIN[1]: au-team.irpo
     dns: ["192.168.100.2"], domains: ["au-team.irpo"]
   });
   assert.deepEqual(parseResolvSearch("nameserver 192.168.100.2\n---RESOLV---\nsearch au-team.irpo example.test\n"), ["au-team.irpo", "example.test"]);
+});
+
+test("HQ-CLI search domain uses only confirmed guest file contents when router serial is down", async () => {
+  for (const [file, expected] of [
+    [{ exitcode: 0, "out-data": "search AU-TEAM.IRPO. other.test\n" }, "pass"],
+    [{ exitcode: 0, "out-data": "search au-team.irpo\nsearch other.test ; au-team.irpo\n" }, "fail"],
+    [{ exitcode: 0, "out-data": "nameserver 10.1.1.1\n" }, "fail"],
+    [{ exitcode: 0, "err-data": "search au-team.irpo" }, "unknown"],
+    [{ exitcode: 1, "out-data": "search au-team.irpo" }, "unknown"],
+    [{ exitcode: 0, "out-truncated": true, "out-data": "search au-team.irpo" }, "unknown"],
+    [new Error("QGA offline"), "unknown"]
+  ]) {
+    const data = pendingAssessment();
+    const adapter = {
+      async vmConsoleCredentials() { throw new Error("router unavailable"); },
+      async guestCommand() { return []; },
+      async guestExec(vmid, bin, args) {
+        if (vmid === 106 && bin === "/bin/cat") {
+          assert.deepEqual(args, ["/etc/resolv.conf"]);
+          if (file instanceof Error) throw file;
+          return file;
+        }
+        return { exitcode: 0, "out-data": "" };
+      }
+    };
+    const events = [];
+    await applyDhcpAndTimezoneChecks(data, adapter, {}, (event) => events.push(event));
+    const results = new Map(events.filter(e => e.kind === "result").map(e => [e.check.id, e.check]));
+    assert.equal(results.get("hq-dhcp-server").status, "unknown");
+    assert.equal(results.get("cli-address").status, "unknown");
+    const check = results.get("cli-domain-search");
+    assert.equal(check.status, expected);
+    assert.ok(!check.evidence.includes("router unavailable"));
+    assert.equal(check.source, expected === "unknown" ? "unavailable" : "live");
+  }
 });
 
 test("EcoRouter user parser requires a password and admin role", () => {

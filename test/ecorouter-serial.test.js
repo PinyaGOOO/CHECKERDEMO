@@ -36,6 +36,21 @@ test("EcoRouter: each prompt is consumed once and own completed show session log
   assert.deepEqual(writes, ["fixture-user\r","fixture-value\r","show hostname\r","exit\r"]);
 });
 
+test("EcoRouter: erased --More-- and (END) share a line with the real CLI prompt on serial0", async () => {
+  const {adapter, writes} = fixture("ecorouter login: ", (value, data) => {
+    if (value === "fixture-user\r") data("Password: ");
+    if (value === "fixture-value\r") data("\r\necorouter>");
+    if (value === "show running-config\r") data("show running-config\r\n!\r\nend\x1b[m\r\n\x1b[m\r\n--More--");
+    if (value === " ") {
+      data("\r\x1b[K\x1b[7m(END)\x1b[27m\x1b[K");
+      data("\r\x1b[K\r\x1b[Kecorouter>", 100);
+    }
+    if (value === "exit\r") data("ecorouter login: ");
+  });
+  assert.equal(await adapter.getHostname(101, credentials), "ecorouter");
+  assert.deepEqual(writes, ["fixture-user\r","fixture-value\r","show running-config\r"," ","exit\r"]);
+});
+
 test("EcoRouter: pre-existing console or unanswered login cannot count as a bad password", async () => {
   for (const prompt of ["hq-rtr(config)#", "Password: "]) {
     const {adapter, writes} = fixture(prompt, () => {});

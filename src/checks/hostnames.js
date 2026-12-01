@@ -4,7 +4,6 @@ export const hostnameRules = [
   { vmid: 100, checkId: "isp-hostname", expected: "ISP" },
   { vmid: 101, checkId: "hq-hostname", expected: "HQ-RTR", expectedDomain: domain },
   { vmid: 102, checkId: "br-hostname", expected: "BR-RTR", expectedDomain: domain },
-  { vmid: 103, checkId: "fw-hostname", expected: `BR-FW.${domain}` },
   { vmid: 104, checkId: "hqsrv-hostname", expected: `HQ-SRV.${domain}` },
   { vmid: 105, checkId: "brsrv-hostname", expected: `BR-SRV.${domain}` },
   { vmid: 106, checkId: "cli-hostname", expected: `HQ-CLI.${domain}` }
@@ -114,6 +113,10 @@ export async function applyEcoRouterHostnameChecks(assessment, proxmox, serial, 
 
 export function recalculateDeviceScores(assessment) {
   for (const device of assessment.devices) {
+    if (device.automaticChecks === false) {
+      Object.assign(device, { checkMode: "not-applicable", score: null, assessedMaxScore: 0 });
+      continue;
+    }
     const liveChecks = device.checks.filter((check) => check.source === "live");
     device.score = liveChecks.reduce((sum, check) => sum + check.score, 0);
     device.assessedMaxScore = liveChecks.reduce((sum, check) => sum + check.maxScore, 0);

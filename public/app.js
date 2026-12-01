@@ -1,6 +1,5 @@
 const state = { assessment: null, selected: "hq-rtr", running: false };
 const $ = (selector) => document.querySelector(selector);
-$("#console-center-link").href = `https://${location.hostname}:8443/consoles.html`;
 
 function deviceStatus(device) {
   if (device.state === "unknown") return "unknown";
@@ -68,6 +67,7 @@ function renderDevices() {
   for (const device of state.assessment.devices) {
     const status = deviceStatus(device);
     const passed = device.checks.filter((check) => check.status === "pass").length;
+    const result = device.checks.some((check) => check.status !== "unknown") ? `${passed}/${device.checks.length}` : "—";
     const row = document.createElement("button");
     row.className = `device-row ${device.state}${device.id === state.selected ? " active" : ""}`;
     row.dataset.id = device.id;
@@ -75,7 +75,7 @@ function renderDevices() {
     row.innerHTML = `
       <span class="device-icon" style="border-color:${device.color}"></span>
       <span class="device-copy"><strong>${device.vmid} · ${device.name}</strong></span>
-      <span class="device-result">${device.checks.some((check) => check.status !== "unknown") ? `${passed}/${device.checks.length}` : "—"}<i class="${status}"></i></span>`;
+      <span class="device-result">${device.automaticChecks === false ? "Вне оценки" : `${result}<i class="${status}"></i>`}</span>`;
     row.addEventListener("click", () => selectDevice(device.id));
     list.append(row);
   }
@@ -91,12 +91,18 @@ function renderDetail() {
   $("#device-state").textContent = device.state === "unknown" ? "НЕИЗВЕСТНО" : device.state.toUpperCase();
   $("#device-state").classList.toggle("stopped", device.state !== "running");
   $("#device-score").textContent = device.checks.some((check) => check.status !== "unknown") ? device.checks.filter((check) => check.status === "pass").length : "—";
-  $("#device-max").textContent = ` / ${device.checks.length}`;
+  $("#device-max").textContent = device.automaticChecks === false ? "" : ` / ${device.checks.length}`;
   $("#device-glyph").style.color = device.color;
-  $("#check-total").textContent = `${device.checks.length} критериев`;
+  $("#check-total").textContent = device.automaticChecks === false ? "Вне оценки" : `${device.checks.length} критериев`;
 
   const list = $("#check-list");
   list.innerHTML = "";
+  if (device.automaticChecks === false) {
+    const note = document.createElement("p");
+    note.textContent = "Для BR-FW нет автоматических критериев в этом модуле. Узел показан в инвентаре; отсутствие оценки не означает отказ Guest Agent.";
+    list.append(note);
+    return;
+  }
   for (const check of device.checks) {
     const meta = statusMeta(check.status);
     const item = document.createElement("article");

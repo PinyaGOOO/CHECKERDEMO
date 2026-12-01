@@ -7,10 +7,8 @@ BRANCH="${BRANCH:-main}"
 INSTALL_DIR="${INSTALL_DIR:-/opt/web-demo-checker}"
 CONFIG_DIR="${CONFIG_DIR:-/etc/web-demo-checker}"
 PORT="${PORT:-8007}"
-CONSOLE_HTTPS_PORT="${CONSOLE_HTTPS_PORT:-8443}"
 NODE_MAJOR="${NODE_MAJOR:-20}"
 SKIP_PACKAGES="${SKIP_PACKAGES:-0}"
-REGENERATE_TLS="${REGENERATE_TLS:-0}"
 QGA_GUEST_VMIDS="${QGA_GUEST_VMIDS:-100 104 105 106}"
 QGA_RESTART_VMIDS="${QGA_RESTART_VMIDS:-}"
 ALT_ISO_NAME="${ALT_ISO_NAME:-alt-server-11.1-x86_64.iso}"
@@ -123,8 +121,6 @@ attach_alt_iso_if_needed() {
 command -v pvesh >/dev/null 2>&1 || fail "pvesh не найден: установку нужно выполнять на Proxmox VE / ALT Virtualization"
 command -v qm >/dev/null 2>&1 || fail "qm не найден: установку нужно выполнять на Proxmox VE / ALT Virtualization"
 [[ "${PORT}" =~ ^[0-9]+$ ]] && (( PORT > 0 && PORT < 65536 )) || fail "некорректный PORT"
-[[ "${CONSOLE_HTTPS_PORT}" =~ ^[0-9]+$ ]] && (( CONSOLE_HTTPS_PORT > 0 && CONSOLE_HTTPS_PORT < 65536 )) || fail "некорректный CONSOLE_HTTPS_PORT"
-[[ "${PORT}" != "${CONSOLE_HTTPS_PORT}" ]] || fail "HTTP и HTTPS порты должны различаться"
 
 if [[ "${SKIP_PACKAGES}" != "1" ]]; then
   log "Установка системных зависимостей"
@@ -137,12 +133,12 @@ if [[ "${SKIP_PACKAGES}" != "1" ]]; then
       # ALT p11 ships a current Node.js as the `node` package. NodeSource's
       # Debian bootstrapper must not be used here: it intentionally rejects ALT.
       apt-get update
-      apt-get install -y ca-certificates curl git openssl tcpdump pamtester node npm
+      apt-get install -y ca-certificates curl git tcpdump node npm
       ;;
     debian|ubuntu)
       export DEBIAN_FRONTEND=noninteractive
       apt-get update
-      apt-get install -y ca-certificates curl git openssl tcpdump pamtester
+      apt-get install -y ca-certificates curl git tcpdump
 
       installed_major=0
       if command -v node >/dev/null 2>&1; then
@@ -210,28 +206,11 @@ npm_config_fetch_timeout="${NPM_FETCH_TIMEOUT:-20000}" \
   npm --prefix "${INSTALL_DIR}" ci --omit=dev --prefer-offline --no-audit --no-fund
 npm --prefix "${INSTALL_DIR}" test
 
-log "Подготовка TLS"
+log "Подготовка конфигурации чекера"
 install -d -m 0700 "${CONFIG_DIR}"
-tls_key="${CONFIG_DIR}/tls.key"
-tls_cert="${CONFIG_DIR}/tls.crt"
-if [[ "${REGENERATE_TLS}" == "1" || ! -s "${tls_key}" || ! -s "${tls_cert}" ]]; then
-  node_name="$(hostname -f 2>/dev/null || hostname)"
-  node_ip="$(detect_ip)"
-  san="DNS:${node_name},DNS:$(hostname)"
-  [[ -z "${node_ip}" ]] || san="${san},IP:${node_ip}"
-  openssl req -x509 -newkey rsa:3072 -sha256 -nodes -days 825 \
-    -keyout "${tls_key}" -out "${tls_cert}" \
-    -subj "/CN=${node_name}" -addext "subjectAltName=${san}"
-fi
-chmod 0600 "${tls_key}"
-chmod 0644 "${tls_cert}"
-
 cat > "${CONFIG_DIR}/checker.env" <<EOF
 NODE_ENV=production
 PORT=${PORT}
-CONSOLE_HTTPS_PORT=${CONSOLE_HTTPS_PORT}
-CONSOLE_TLS_KEY=${tls_key}
-CONSOLE_TLS_CERT=${tls_cert}
 CHECKER_MODE=live
 CHECKER_TRANSPORT=local
 EOF
@@ -274,26 +253,23 @@ systemctl restart "${SERVICE_NAME}.service"
 
 log "Проверка сервиса"
 http_ok=0
-https_ok=0
 for _ in {1..20}; do
   curl -fsS "http://127.0.0.1:${PORT}/api/health" >/dev/null 2>&1 && http_ok=1 || true
-  curl -kfsS "https://127.0.0.1:${CONSOLE_HTTPS_PORT}/api/console/session" >/dev/null 2>&1 && https_ok=1 || true
-  if (( http_ok == 1 && https_ok == 1 )); then
+  if (( http_ok == 1 )); then
     break
   fi
   sleep 0.5
 done
 
-if (( http_ok != 1 || https_ok != 1 )); then
+if (( http_ok != 1 )); then
   systemctl --no-pager --full status "${SERVICE_NAME}.service" || true
   journalctl -u "${SERVICE_NAME}.service" -n 50 --no-pager || true
-  fail "сервис запущен, но проверка портов не пройдена"
+  fail "не удалось получить ответ от HTTP API чекера"
 fi
 
 node_ip="$(detect_ip)"
 node_ip="${node_ip:-127.0.0.1}"
 log "Установка завершена"
 printf 'Панель:   http://%s:%s/\n' "${node_ip}" "${PORT}"
-printf 'Консоли: https://%s:%s/consoles.html\n' "${node_ip}" "${CONSOLE_HTTPS_PORT}"
 printf 'Статус:  systemctl status %s\n' "${SERVICE_NAME}"
-printf '\nОграничьте доступ к портам %s и %s правилами firewall.\n' "${PORT}" "${CONSOLE_HTTPS_PORT}"
+printf '\nОграничьте доступ к порту %s правилами firewall.\n' "${PORT}"

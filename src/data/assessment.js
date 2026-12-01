@@ -43,7 +43,7 @@ export const assessment = {
     },
     {
       id: "br-fw", vmid: 103, name: "BR-FW", role: "Ideco NGFW", type: "firewall", color: "#c9bec2", state: "running",
-      score: 10, maxScore: 18,
+      automaticChecks: false, score: 10, maxScore: 18,
       checks: [
         { id: "fw-running", title: "Службы межсетевого экрана", status: "pass", score: 3, maxScore: 3, method: "SSH diagnostics", evidence: "ideco-firewall-backend: active", duration: 582 },
         { id: "fw-policy", title: "Политики доступа", status: "warning", score: 3, maxScore: 6, method: "Network probe", evidence: "Разрешённые проверки: 4/5; запрещённые: 3/4", duration: 2186 },
@@ -93,6 +93,9 @@ export function pendingAssessment() {
   Object.assign(pending.lab, { mode: "pending", startedAt: null, checkedAt: null, connection: null });
   for (const device of pending.devices) {
     Object.assign(device, { state: "unknown", score: null, assessedMaxScore: 0, checkMode: "pending" });
+    if (device.automaticChecks === false) {
+      Object.assign(device, { checkMode: "not-applicable", maxScore: 0, checks: [] });
+    }
     for (const check of device.checks) {
       Object.assign(check, {
         status: "unknown", source: "pending", score: null,

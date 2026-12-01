@@ -136,11 +136,13 @@ export function parseClientDhcp(output) {
 }
 
 export function parseResolvSearch(output) {
-  const resolv = output.split("---RESOLV---").at(-1) || "";
-  return resolv.split(/\r?\n/).flatMap((line) => {
-    const match = line.match(/^\s*search\s+(.+?)\s*(?:#.*)?$/i);
-    return match ? match[1].split(/\s+/).map((domain) => domain.replace(/\.$/, "").toLowerCase()) : [];
-  });
+  let domains = [];
+  for (const line of output.split(/\r?\n/)) {
+    const [option, ...values] = line.replace(/[#;].*$/, "").trim().split(/\s+/);
+    if (option === "search") domains = values.map((value) => value.replace(/\.$/, "").toLowerCase());
+    if (option === "domain") domains = []; // A later domain line replaces the explicit search list.
+  }
+  return domains;
 }
 
 function validateDhcp(routerConfig, routerBrief, serverAddresses, hqServerSocket, clientOutput) {
@@ -173,7 +175,7 @@ function validateDhcp(routerConfig, routerBrief, serverAddresses, hqServerSocket
     && isPrivateIpv4(client.address) && sameSubnet(client.address, matched.endpoint.address, 24)
     && client.gateway === matched.endpoint.address
     && hqServerAddress && client.dns.includes(hqServerAddress.address));
-  return { matched, hqServerAddress, poolValid, optionsValid, hqServerNotServingDhcp, client, clientValid, resolvSearch: parseResolvSearch(clientOutput) };
+  return { matched, hqServerAddress, poolValid, optionsValid, hqServerNotServingDhcp, client, clientValid };
 }
 
 async function collectLinuxTimezone(vmid, adapter, report) {
@@ -192,6 +194,8 @@ export async function applyDhcpAndTimezoneChecks(assessment, adapter, serial, re
   const startedAt = performance.now();
   const duration = () => Math.max(1, Math.round(performance.now() - startedAt));
 
+  // This criterion only needs the guest resolver; a broken router must not mask its result.
+  await checkClientSearch(byVmid.get(106), adapter, report, duration);
   const linuxTimezones = new Map(await Promise.all(linuxTimezoneVmids.map(async (vmid) => [vmid, await collectLinuxTimezone(vmid, adapter, report)])));
   const routerData = new Map(await Promise.all(routerTimezoneVmids.map(async (vmid) => {
     try {
@@ -251,7 +255,7 @@ export async function applyDhcpAndTimezoneChecks(assessment, adapter, serial, re
       })(),
       adapter.guestCommand(104, "network-get-interfaces"),
       adapter.guestExec(104, "/bin/sh", ["-lc", "if ss -H -lun 2>/dev/null | grep -Eq '(^|[[:space:]])[^[:space:]]*:67[[:space:]]'; then echo LISTENING_UDP67=yes; else echo LISTENING_UDP67=no; fi"]),
-      adapter.guestExec(106, "/bin/sh", ["-lc", "uuid=$(nmcli -t -f UUID,DEVICE connection show --active 2>/dev/null | awk -F: '$2 != \"lo\" {print $1; exit}'); printf 'METHOD='; nmcli -g ipv4.method connection show \"$uuid\" 2>/dev/null; nmcli device show ens19 2>/dev/null; echo ---RESOLV---; cat /etc/resolv.conf 2>/dev/null"])
+      adapter.guestExec(106, "/bin/sh", ["-lc", "uuid=$(nmcli -t -f UUID,DEVICE connection show --active 2>/dev/null | awk -F: '$2 != \"lo\" {print $1; exit}'); printf 'METHOD='; nmcli -g ipv4.method connection show \"$uuid\" 2>/dev/null; nmcli device show ens19 2>/dev/null"])
     ]);
     dhcpData = validateDhcp(hqRouter.config, brief, ipv4Addresses(serverInterfaces), outputOf(hqServerSocket), outputOf(clientOutput));
   } catch (error) {
@@ -288,17 +292,26 @@ export async function applyDhcpAndTimezoneChecks(assessment, adapter, serial, re
       `method=${dhcpData.client.method || "не найден"} · адрес=${dhcpData.client.address ? `${dhcpData.client.address}/${dhcpData.client.prefix}` : "нет"} · gateway=${dhcpData.client.gateway || "нет"} · DNS=${dhcpData.client.dns.join(",") || "нет"} · сервер HQ-RTR=${serverCheck.status === "pass" ? "подтверждён" : "не подтверждён"}`, duration());
   }
   reportResult(report, cliDevice, clientCheck);
+}
 
+async function checkClientSearch(cliDevice, adapter, report, duration) {
   const searchCheck = upsertCheck(cliDevice, "cli-domain-search", {
     title: "DNS search domain",
     maxScore: 1,
     method: "QEMU Guest Agent · /etc/resolv.conf",
     expected: "search au-team.irpo"
   });
-  if (dhcpError) setResult(searchCheck, "unknown", `Данные недоступны · ${dhcpError}`, duration());
-  else {
-    const valid = dhcpData.resolvSearch.includes("au-team.irpo");
-    setResult(searchCheck, valid ? "pass" : "fail", `/etc/resolv.conf: search=${dhcpData.resolvSearch.join(", ") || "не задан"}`, duration());
+  try {
+    report({ kind: "command", vmid: 106, command: "cat /etc/resolv.conf", message: "Читаем DNS search domain непосредственно на HQ-CLI" });
+    const file = await adapter.guestExec(106, "/bin/cat", ["/etc/resolv.conf"]);
+    if ((file.exitcode ?? file["exit-code"]) !== 0 || file["out-truncated"] || typeof file["out-data"] !== "string") {
+      throw new Error(file["err-data"] || "Чтение файла не подтверждено");
+    }
+    const domains = parseResolvSearch(file["out-data"]);
+    setResult(searchCheck, domains.includes("au-team.irpo") ? "pass" : "fail",
+      `/etc/resolv.conf: search=${domains.join(", ") || "не задан"}`, duration());
+  } catch (error) {
+    setResult(searchCheck, "unknown", `Данные HQ-CLI недоступны · ${errorSummary(error)}`, duration());
   }
   reportResult(report, cliDevice, searchCheck);
 }

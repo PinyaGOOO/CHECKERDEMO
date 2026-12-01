@@ -18,8 +18,10 @@ function stripPagerMarkers(value) {
 
 function cliPromptVisible(value) {
   const lines = cleanTerminalOutput(value).split("\n");
+  // EcoRouter's pager erases its footer with CR + CSI K. The transcript
+  // still contains "--More--(END)ecorouter>" on one line after ANSI removal.
   const tail = lines.slice(-3).join("\n").trimEnd();
-  return /(?:^|\n)(?:\(END\))?[A-Za-z0-9_.-]+(?:\([^\n)]*\))?[>#]\s*$/.test(tail);
+  return /(?:^|\n)(?:--More--(?:\(byte\s+\d+\))?|\(END\))*[A-Za-z0-9_.-]+(?:\([^\n)]*\))?[>#]$/i.test(tail);
 }
 
 export function parseEcoRouterLogin(value) {
@@ -158,9 +160,10 @@ export class EcoRouterSerialAdapter {
       send(command + "\r");
       const output = await waitFor(raw => {
         const text = cleanTerminalOutput(raw);
+        if (cliPromptVisible(text)) return text;
         const count = (text.match(/--More--/gi) || []).length;
         while (pagers < count) { socket.write(" "); pagers++; }
-        return cliPromptVisible(text) && text;
+        return false;
       }, "Неполный ответ EcoRouter: CLI не вернул приглашение после команды", Math.max(this.timeout, wait + 8000));
       setReady(true);
       const full = stripPagerMarkers(output);
