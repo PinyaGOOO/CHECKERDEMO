@@ -9,6 +9,9 @@ const COOKIE = "__Host-CheckerConsole";
 const MIN = 60000, MAX_BODY = 8192, GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 const nonce = () => randomBytes(32).toString("base64url");
 const fault = (status, message) => Object.assign(new Error(message), { status });
+const centerReplaced = () => Object.assign(fault(409, "Управление консолями передано другой вкладке. Откройте центр заново."), {code:"CENTER_REPLACED"});
+// RFC 6455 private close code 4001. Server-to-browser frames are not masked.
+const replacedFrame = Buffer.from([0x88, 2, 0x0f, 0xa1]);
 const PVE_ERROR = "Proxmox недоступен либо не прошёл проверку TLS";
 const cookie = (id, age) => `${COOKIE}=${id}; Path=/; Max-Age=${age}; Secure; HttpOnly; SameSite=Strict`;
 const isOrigin = req => !!req.socket.encrypted && !!req.headers.host && req.headers.origin === "https://" + req.headers.host;
@@ -81,15 +84,20 @@ export function createPveConsoleGateway({ assessmentBusy = () => false, request 
   const sessions = new Map(), handles = new Map(), serialLocks = new Map(), attempts = new Map();
   const router = id => id === 101 || id === 102;
 
-  function release(h) {
+  function release(h, replaced = false) {
+    if (handles.get(h.id) !== h) return;
     handles.delete(h.id);
     if (serialLocks.get(h.vmid) === h.id) serialLocks.delete(h.vmid);
     sessions.get(h.owner)?.handles.delete(h.id);
-    h.cancel?.();
+    h.cancel?.(replaced);
+  }
+  function retireCenter(s, replaced = false) {
+    s.center = null;
+    for (const id of [...s.handles]) { const h = handles.get(id); if (h) release(h, replaced); }
   }
   function revoke(id) {
     const s = sessions.get(id);
-    if (s) for (const handle of [...s.handles]) { const h = handles.get(handle); if (h) release(h); }
+    if (s) retireCenter(s);
     sessions.delete(id);
   }
   function reap() {
@@ -118,6 +126,11 @@ export function createPveConsoleGateway({ assessmentBusy = () => false, request 
       if (req.method !== "POST") throw fault(404,"Не найдено");
       if (!isOrigin(req)) throw fault(403,"Неверный источник запроса");
       if (path === "/api/console/logout") {
+        const {center} = await body(req);
+        // Tabs share cookies. A displaced page (even one with no live socket to
+        // receive the close notification) must not log the new center out.
+        if (!s || sessions.get(id) !== s) { json(res,200,{user:null}); return true; }
+        if ((s.center || center) && s.center !== center) throw centerReplaced();
         revoke(id); json(res,200,{user:null},{"Set-Cookie":cookie("",0)}); return true;
       }
       if (path === "/api/console/login" || path === "/api/console/otp") {
@@ -145,10 +158,24 @@ export function createPveConsoleGateway({ assessmentBusy = () => false, request 
           until:now() + age * 1000,handles:new Set()});
         json(res,200,tfa ? {tfa:true} : {user:data.username},{"Set-Cookie":cookie(sid,age)}); return true;
       }
+      if (path === "/api/console/center") {
+        if (!s || s.tfa) throw fault(401,"Войдите в Proxmox");
+        await body(req);
+        if (sessions.get(id) !== s || s.until <= now()) throw fault(401,"Сессия истекла");
+        // A page claims the workbench exactly once, not whenever a tile retries.
+        // root@pam is PVE's superuser; its takeover is local to this Checker.
+        for (const prior of sessions.values()) {
+          if (prior.center && (prior.user === s.user || s.user === "root@pam")) retireCenter(prior, true);
+        }
+        s.center = nonce();
+        json(res,200,{center:s.center}); return true;
+      }
       const m = /^\/api\/console\/(10[0-6])\/open$/.exec(path);
       if (!m) throw fault(404,"Не найдено");
       if (!s || s.tfa) throw fault(401,"Войдите в Proxmox");
-      const vmid = Number(m[1]), {mode} = await body(req);
+      const vmid = Number(m[1]), {mode,center} = await body(req);
+      if (sessions.get(id) !== s || s.until <= now()) throw fault(401,"Сессия истекла");
+      if (!s.center || center !== s.center) throw centerReplaced();
       if (mode !== "serial" && mode !== "vnc") throw fault(400,"Неизвестный тип консоли");
       if (mode === "serial" && (serialLocks.has(vmid) || (router(vmid) && assessmentBusy())))
         throw fault(409,"Serial-консоль занята; дождитесь завершения проверки или сеанса");
@@ -160,7 +187,9 @@ export function createPveConsoleGateway({ assessmentBusy = () => false, request 
         const route = `/nodes/${node}/qemu/${vmid}/`;
         const r = await request(route + (mode === "serial" ? "termproxy" : "vncproxy"),
           mode === "serial" ? {serial:"serial0"} : {websocket:"1","generate-password":"1"}, s);
-        if (handles.get(h.id) !== h || sessions.get(id) !== s) throw fault(401,"Сессия истекла");
+        if (sessions.get(id) !== s || s.until <= now()) throw fault(401,"Сессия истекла");
+        if (center !== s.center) throw centerReplaced();
+        if (handles.get(h.id) !== h) throw fault(409,"Время подключения истекло");
         const port = Number(r.port);
         if (!Number.isInteger(port) || port < 5900 || port > 5999 || typeof r.ticket !== "string" || !r.ticket ||
             r.ticket.length > 512 || r.user !== s.user) throw fault(502,"Proxmox не выдал билет консоли");
@@ -168,7 +197,7 @@ export function createPveConsoleGateway({ assessmentBusy = () => false, request 
         h.until = now() + 10000;
         json(res,200,{user:r.user,ticket:r.ticket,password:r.password || r.ticket,wsPath:"/api/console/socket/" + h.id});
       } catch (e) { release(h); throw e; }
-    } catch (e) { json(res,e.status || 502,{error:e.status ? e.message : PVE_ERROR}); }
+    } catch (e) { json(res,e.status || 502,{error:e.status ? e.message : PVE_ERROR,...(e.code === "CENTER_REPLACED" ? {code:e.code} : {})}); }
     return true;
   }
 
@@ -185,9 +214,16 @@ export function createPveConsoleGateway({ assessmentBusy = () => false, request 
         req.headers["sec-websocket-version"] !== "13" || !/^[A-Za-z0-9+/]{22}==$/.test(key || "") ||
         (protocols && !protocols.split(/,\s*/).includes("binary"))) return deny(socket,400);
     h.used = true; socket.pause();
-    let up, peer;
+    let up, peer, upgraded = false;
     const finish = () => { if (handles.get(h.id) === h) release(h); };
-    h.cancel = () => { up?.destroy(); peer?.destroy(); socket.destroy(); };
+    h.cancel = replaced => {
+      if (peer) { socket.unpipe?.(peer); peer.unpipe?.(socket); }
+      up?.destroy(); peer?.destroy();
+      if (replaced && upgraded && !socket.destroyed) {
+        socket.end(replacedFrame);
+        if (!socket.destroyed) socket.setTimeout(1000, () => socket.destroy());
+      } else socket.destroy();
+    };
     socket.once("close",finish); socket.once("error",finish); socket.once("end",finish);
     try {
       up = openUpgrade(h.path,s.ticket,{"Connection":"Upgrade","Upgrade":"websocket",
@@ -199,9 +235,11 @@ export function createPveConsoleGateway({ assessmentBusy = () => false, request 
         if (response.statusCode !== 101 || response.headers["sec-websocket-accept"] !== accept ||
             (response.headers["sec-websocket-protocol"] && response.headers["sec-websocket-protocol"] !== "binary")) return finish();
         stream.setTimeout(0); up.setTimeout(0);
+        socket.setKeepAlive?.(true, 30000); stream.setKeepAlive?.(true, 30000);
         stream.once("error",finish); stream.once("end",finish); stream.once("close",finish);
         socket.write("HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Accept: " + accept +
           (protocols ? "\r\nSec-WebSocket-Protocol: binary" : "") + "\r\n\r\n");
+        upgraded = true;
         if (head?.length) stream.write(head);
         if (extra?.length) socket.write(extra);
         socket.pipe(stream); stream.pipe(socket); socket.resume();

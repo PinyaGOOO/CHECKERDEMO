@@ -6,6 +6,7 @@ const devices = [
   [102, "BR-RTR"], [103, "BR-FW", "vnc"], [105, "BR-SRV"]
 ];
 let user = null;
+let center = null, claim = null, replaced = false;
 let wave = 0, opening = false, pageActive = true, authVersion = 0;
 const views = new Map();
 const status = (message) => { $("notice").textContent = message; };
@@ -20,6 +21,7 @@ async function api(action, body, signal) {
   if (!response.ok) {
     const error = new Error(result.error || "Запрос не выполнен (" + response.status + ")");
     error.status = response.status;
+    error.code = result.code;
     throw error;
   }
   return result;
@@ -28,7 +30,7 @@ async function api(action, body, signal) {
 function showSession(result) {
   const next = result.tfa ? null : result.user || null;
   const changed = user !== next;
-  if (changed) closeAll();
+  if (changed) { resetCenter(); closeAll(); }
   user = next;
   $("account").hidden = !user;
   $("auth").hidden = !!user;
@@ -39,7 +41,37 @@ function showSession(result) {
   $("password").value = ""; $("otp").value = "";
   status("");
   if (result.tfa) $("otp").focus();
-  if (changed && user && pageActive) void connectAll();
+  if (changed && user && pageActive) void enterCenter();
+}
+
+function resetCenter() {
+  claim?.abort(); claim = null; center = null; replaced = false;
+  $("workbench").inert = true;
+  $("logout").disabled = false;
+}
+async function enterCenter() {
+  const controller = new AbortController();
+  claim = controller;
+  try {
+    const result = await api("center", {}, controller.signal);
+    if (claim !== controller || !pageActive || !user) return;
+    if (typeof result.center !== "string" || !result.center) throw new Error("Сервер не подтвердил открытие центра");
+    center = result.center;
+    $("workbench").inert = false;
+    await connectAll();
+  } catch (error) {
+    if (claim !== controller || !pageActive) return;
+    if (error.status === 401) { showSession({}); status("Сессия истекла. Войдите снова."); }
+    else status("Не удалось открыть центр консолей: " + error.message + ". Обновите страницу для повторной попытки.");
+  } finally { if (claim === controller) claim = null; }
+}
+function centerReplaced() {
+  if (replaced || !user) return;
+  center = null; replaced = true;
+  closeAll("Отключена: центр открыт в другом окне");
+  $("workbench").inert = true;
+  $("logout").disabled = true;
+  status("Консоли открыты в другом окне. Чтобы вернуть управление сюда, обновите страницу.");
 }
 
 async function loginAction(event, action, values) {
@@ -73,22 +105,29 @@ $("verify").addEventListener("submit", (event) => {
   loginAction(event, "otp", { otp });
 });
 async function logout() {
-  ++authVersion;
+  if (replaced) return; // A displaced tab may still share the active tab's login cookie.
+  const version = ++authVersion, lease = center;
+  resetCenter();
   closeAll();
   const controls = [$("logout"), $("cancel-otp")];
   controls.forEach(b => b.disabled = true);
-  try { await api("logout", {}); showSession({}); }
-  catch (error) { status("Выход не подтверждён: " + error.message); }
-  finally { controls.forEach(b => b.disabled = false); }
+  try {
+    await api("logout", { center:lease });
+    if (version === authVersion && pageActive) showSession({});
+  } catch (error) {
+    if (version !== authVersion || !pageActive) return;
+    if (error.status === 409 && error.code === "CENTER_REPLACED") centerReplaced();
+    else status("Выход не подтверждён: " + error.message + ". Обновите страницу, чтобы проверить сессию.");
+  } finally { if (version === authVersion && !replaced) controls.forEach(b => b.disabled = false); }
 }
 $("logout").addEventListener("click", logout);
 $("cancel-otp").addEventListener("click", logout);
-function closeAll() {
+function closeAll(message) {
   ++wave; opening = false;
-  for (const view of views.values()) view.close();
+  for (const view of views.values()) view.close(message);
 }
 async function connectAll() {
-  if (opening || !user || !pageActive) return;
+  if (opening || !center || !pageActive) return;
   opening = true;
   const batch = ++wave;
   const pending = Array.from(views.values(), view => ({ view, revision:view.revision }));
@@ -102,9 +141,9 @@ async function connectAll() {
   finally { if (wave === batch) opening = false; }
 }
 $("connect-all").addEventListener("click", () => void connectAll());
-$("disconnect-all").addEventListener("click", closeAll);
+$("disconnect-all").addEventListener("click", () => closeAll());
 window.addEventListener("pagehide", () => {
-  pageActive = false; ++authVersion; closeAll(); user = null;
+  pageActive = false; ++authVersion; resetCenter(); closeAll(); user = null;
 });
 window.addEventListener("pageshow", event => {
   if (event.persisted) { pageActive = true; showSession({}); void readSession(); }
@@ -147,7 +186,7 @@ function card(id, name, defaultMode = "serial") {
     if (active) close(); else void connect(true);
   });
   async function connect(manual) {
-    if (active || !user || !pageActive) return;
+    if (active || !center || !pageActive) return;
     const mode = select.value;
     const entry = { disposers:[], controller:new AbortController() };
     active = entry;
@@ -163,12 +202,17 @@ function card(id, name, defaultMode = "serial") {
         ? Promise.all([import("/vendor/xterm/xterm.mjs"), import("/vendor/xterm/addon-fit.mjs")])
         : Promise.all([import("/vendor/novnc/core/rfb.js")]));
       if (!current()) return;
-      const link = await api(id + "/open", { mode }, entry.controller.signal);
+      const link = await api(id + "/open", { mode, center }, entry.controller.signal);
       if (!current()) return;
       const url = consoleUrl(location.origin, link.wsPath);
       if (mode === "vnc") {
         const RFB = modules[0].default;
-        const rfb = new RFB(host, url, { credentials:{ password:link.password }, wsProtocols:["binary"] });
+        // noVNC's disconnect event omits the WebSocket close code. Use its public
+        // raw-channel constructor so replacement also works for a VNC-only user.
+        const ws = new WebSocket(url, "binary");
+        entry.disposers.push(() => ws.close());
+        ws.addEventListener("close", event => { if (current() && event.code === 4001) centerReplaced(); });
+        const rfb = new RFB(host, ws, { credentials:{ password:link.password } });
         entry.disposers.push(() => rfb.disconnect());
         rfb.scaleViewport = true; rfb.showDotCursor = true;
         rfb.addEventListener("connect", ready);
@@ -186,11 +230,15 @@ function card(id, name, defaultMode = "serial") {
         const ws = new WebSocket(url, "binary");
         entry.disposers.push(() => ws.close()); ws.binaryType = "arraybuffer";
         const send = data => { if (current() && ws.readyState === WebSocket.OPEN) ws.send(data); };
-        let accepted = false;
+        let accepted = false, lastSize = "";
+        const resize = (cols, rows) => {
+          const frame = sizeFrame(cols, rows);
+          if (accepted && frame !== lastSize) { lastSize = frame; send(frame); }
+        };
         const receive = serialReceiver(() => {
           accepted = true; term.options.disableStdin = false; ready();
           if (manual && current() && document.activeElement === toggle) term.focus();
-          send(sizeFrame(term.cols, term.rows));
+          resize(term.cols, term.rows);
         }, data => term.write(data));
         ws.onopen = () => { send(link.user + ":" + link.ticket + "\n"); };
         ws.onmessage = event => {
@@ -198,9 +246,17 @@ function card(id, name, defaultMode = "serial") {
           try { receive(new Uint8Array(event.data)); } catch (error) { fail(error.message); }
         };
         ws.onerror = () => fail("Ошибка соединения с serial-консолью");
-        ws.onclose = () => fail("Соединение serial закрыто");
-        term.onData(data => { if (accepted) send(inputFrame(data)); });
-        term.onResize(({cols,rows}) => { if (accepted) send(sizeFrame(cols, rows)); });
+        ws.onclose = event => {
+          if (!current()) return;
+          if (event.code === 4001) centerReplaced(); else fail("Соединение serial закрыто");
+        };
+        // xterm also emits onData for terminal-generated responses. Only the
+        // focused console should feed the guest; never send an empty input frame.
+        term.onData(data => {
+          if (accepted && data && term.textarea === document.activeElement && document.hasFocus()) send(inputFrame(data));
+        });
+        term.onResize(({cols,rows}) => resize(cols, rows));
+        // Termproxy's required keepalive is a protocol frame, not terminal input.
         const ping = setInterval(() => { if (accepted) send("2"); }, 30000);
         entry.disposers.push(() => clearInterval(ping));
         const observer = new ResizeObserver(() => { if (current()) fit.fit(); });
@@ -208,6 +264,7 @@ function card(id, name, defaultMode = "serial") {
       }
     } catch (error) {
       if (!current()) return;
+      if (error.status === 409 && error.code === "CENTER_REPLACED") { centerReplaced(); return; }
       fail(error.message);
       if (error.status === 401) { showSession({}); status("Сессия истекла. Войдите снова."); }
     }
