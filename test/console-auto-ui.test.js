@@ -14,7 +14,7 @@ const tick = () => new Promise(resolve => setImmediate(resolve));
 // Evaluate the actual browser entrypoint: auth forms, its open/close state,
 // fetch calls and viewer lifecycles run as shipped. Only browser APIs and the
 // two terminal rendering libraries are fakes; no PVE network is contacted.
-function browser({session = {}, login = {user:"teacher@pve"}, deny, blockOpens=false, blockClaims=false, stale=false, staleLogout=false} = {}) {
+function browser({session = {}, login = {user:"teacher@pam"}, deny, blockOpens=false, blockClaims=false, stale=false, staleLogout=false} = {}) {
   const opens = [], sockets = [], focus = [], timers = new Map(), pendingOpens = [], pendingClaims = [];
   const calls = [], terminals = [];
   let time = 0, serial = 0;
@@ -61,8 +61,10 @@ function browser({session = {}, login = {user:"teacher@pve"}, deny, blockOpens=f
     calls.push(url);
     switch (url) {
     case "/api/console/session": return reply(200,session);
-    case "/api/console/login": return reply(200,login);
-    case "/api/console/otp": return reply(200,{user:"teacher@pve"});
+    case "/api/console/login":
+      assert.deepEqual(JSON.parse(opts.body), {username:"teacher",password:"demo"});
+      return reply(200,login);
+    case "/api/console/otp": return reply(200,{user:"teacher@pam"});
     case "/api/console/logout":
       assert.deepEqual(JSON.parse(opts.body),{center:calls.includes("/api/console/center") ? "page-lease" : null});
       return staleLogout ? reply(409,{error:"Центр заменён",code:"CENTER_REPLACED"}) : reply(200,{});
@@ -80,7 +82,7 @@ function browser({session = {}, login = {user:"teacher@pve"}, deny, blockOpens=f
     if (blockOpens) await new Promise(resolve=>pendingOpens.push(resolve));
     if (vm===deny) return reply(403,{error:"Нет права VM.Console"});
     if (stale) return reply(409,{error:"Центр заменён",code:"CENTER_REPLACED"});
-    return reply(200,{user:"teacher@pve",ticket:"test",password:"test",wsPath:"/api/console/socket/mock_"+vm});
+    return reply(200,{user:"teacher@pam",ticket:"test",password:"test",wsPath:"/api/console/socket/mock_"+vm});
   }
   const loadViewer = async path => path.includes("novnc") ? {default:RFB} :
     path.includes("addon") ? {FitAddon:class {fit(){}}} : {Terminal};
@@ -110,8 +112,12 @@ function assertAllOnce({opens}) {
 }
 
 test("an existing Proxmox session automatically opens all seven consoles without stealing focus", async () => {
-  const ui = browser({session:{user:"teacher@pve"}});
+  const form = page("consoles.html").split('<form id="login"')[1].split("</form>")[0];
+  assert.match(form, /for="username">Логин<\/label>/);
+  assert.doesNotMatch(form, /област|realm|@pam/i);
+  const ui = browser({session:{user:"teacher@pam"}});
   await ui.settle();
+  assert.equal(ui.get("username-display").textContent, "teacher");
   assertAllOnce(ui);
   assert.equal(ui.sockets.length,7);
   assert.deepEqual(ui.calls.slice(0,2),["/api/console/session","/api/console/center"]);
@@ -125,7 +131,7 @@ test("an existing Proxmox session automatically opens all seven consoles without
 test("login and pending second factor do not open consoles; successful OTP starts all seven", async () => {
   const ui = browser({login:{tfa:true}});
   await ui.settle(); assert.equal(ui.opens.length,0);
-  ui.get("username").value="teacher@pve";
+  ui.get("username").value="teacher";
   ui.get("password").value="demo";
   ui.get("login").fire("submit");
   await ui.settle(); assert.equal(ui.opens.length,0);
@@ -147,7 +153,7 @@ test("a pending OTP can still be cancelled without a center", async () => {
 });
 
 test("one denied VM does not block the rest or create a background retry loop", async () => {
-  const ui = browser({session:{user:"teacher@pve"},deny:102});
+  const ui = browser({session:{user:"teacher@pam"},deny:102});
   await ui.settle();
   assertAllOnce(ui); assert.equal(ui.sockets.length,6);
   await ui.settle(20000);
@@ -155,7 +161,7 @@ test("one denied VM does not block the rest or create a background retry loop", 
 });
 
 for (const vmid of [101,103]) test("a takeover on VM "+vmid+" retires the whole old center, including VNC, without reconnecting", async () => {
-  const ui=browser({session:{user:"teacher@pve"}});
+  const ui=browser({session:{user:"teacher@pam"}});
   await ui.settle();
   const card=ui.get("devices").children.find(el=>el.dataset.vmid===String(vmid));
   const socket=ui.sockets.find(s=>s.url.endsWith("/mock_"+vmid));
@@ -175,7 +181,7 @@ for (const vmid of [101,103]) test("a takeover on VM "+vmid+" retires the whole 
 });
 
 test("a stale center response stops outstanding opens and does not request another claim", async () => {
-  const ui=browser({session:{user:"teacher@pve"},stale:true});
+  const ui=browser({session:{user:"teacher@pam"},stale:true});
   await ui.settle();
   assert.ok(ui.opens.length>0 && ui.opens.length<=2);
   const count=ui.calls.length;
@@ -185,7 +191,7 @@ test("a stale center response stops outstanding opens and does not request anoth
 });
 
 test("logout after all old sockets are closed presents the old lease, and a rejected logout leaves the new session alone", async () => {
-  const ui=browser({session:{user:"teacher@pve"},staleLogout:true});
+  const ui=browser({session:{user:"teacher@pam"},staleLogout:true});
   await ui.settle();
   ui.get("disconnect-all").click();
   assert.ok(ui.sockets.every(s=>s.closed));
@@ -199,7 +205,7 @@ test("logout after all old sockets are closed presents the old lease, and a reje
 });
 
 test("leaving before a pending center response cannot activate the departed page", async () => {
-  const ui=browser({session:{user:"teacher@pve"},blockClaims:true});
+  const ui=browser({session:{user:"teacher@pam"},blockClaims:true});
   await ui.settle();
   assert.equal(ui.pendingClaims.length,1); assert.equal(ui.opens.length,0);
   ui.window.fire("pagehide");ui.pendingClaims[0]();
@@ -207,18 +213,18 @@ test("leaving before a pending center response cannot activate the departed page
 });
 
 test("idle serial cards send only authentication, changed geometry and termproxy keepalives, never guest input", async () => {
-  const ui=browser({session:{user:"teacher@pve"}});await ui.settle();
+  const ui=browser({session:{user:"teacher@pam"}});await ui.settle();
   const serialSockets=ui.sockets.filter(s=>s.sent.length);
   assert.equal(serialSockets.length,5);
   for (const t of ui.terminals) { t.emitData("\x1b[1;1R"); t.emitData(""); t.emitResize({cols:80,rows:24}); }
   await ui.settle(61000);
-  for (const s of serialSockets) assert.deepEqual(s.sent,["teacher@pve:test\n","1:80:24:","2","2"]);
+  for (const s of serialSockets) assert.deepEqual(s.sent,["teacher@pam:test\n","1:80:24:","2","2"]);
   const t=ui.terminals[0];t.focus();t.emitData("");t.emitData("p");t.emitData("\x1b[1;1R");t.emitResize({cols:90,rows:25});
   assert.deepEqual(serialSockets[0].sent.slice(4),["0:1:p","0:6:\x1b[1;1R","1:90:25:"]);
 });
 
 test("leaving the page cancels queued/late connections: no sockets open after pagehide", async () => {
-  const ui=browser({session:{user:"teacher@pve"},blockOpens:true});
+  const ui=browser({session:{user:"teacher@pam"},blockOpens:true});
   await ui.settle();
   assert.ok(ui.opens.length > 0 && ui.opens.length <= 2, "queue must limit simultaneous ticket requests");
   ui.window.fire("pagehide");
@@ -230,7 +236,7 @@ test("leaving the page cancels queued/late connections: no sockets open after pa
 });
 
 test("returning from browser history checks the current session instead of reusing expired access", async () => {
-  const session={user:"teacher@pve"};
+  const session={user:"teacher@pam"};
   const ui=browser({session});
   await ui.settle(); assertAllOnce(ui);
   ui.window.fire("pagehide", {persisted:true});

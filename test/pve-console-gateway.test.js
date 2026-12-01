@@ -5,13 +5,13 @@ import { Readable } from "node:stream";
 import { createHash } from "node:crypto";
 import { createPveConsoleGateway } from "../src/services/pve-console-gateway.js";
 
-const origin = "https://checker.test:8007", good = {username:"teacher@pve",ticket:"PVE:teacher@pve:abc",CSRFPreventionToken:"csrf"};
+const origin = "https://checker.test:8007", good = {username:"teacher@pam",ticket:"PVE:teacher@pam:abc",CSRFPreventionToken:"csrf"};
 function harness(t, opts={}) {
   const calls = [];
   const gateway = createPveConsoleGateway({node:"lab",request:async (...args) => {
     calls.push(args);
     if (args[0] === "/access/ticket") return good;
-    return {user:"teacher@pve",port:"5901",ticket:"PVEVNC:test",password:"temporary-vnc"};
+    return {user:good.username,port:"5901",ticket:"PVEVNC:test",password:"temporary-vnc"};
   },...opts});
   t.after(() => gateway.close());
   async function http(path, {method="POST",cookie,body={},headers={},encrypted=true}={}) {
@@ -21,7 +21,7 @@ function harness(t, opts={}) {
     const res = {writeHead(status,headers){this.status=status;this.headers=headers;},end(text){this.json=JSON.parse(text);}};
     await gateway.handle(req,res); return res;
   }
-  async function login(username="teacher@pve") {
+  async function login(username="teacher") {
     const r = await http("login",{body:{username,password:"fixture"}});
     assert.equal(r.status,200); return r.headers["Set-Cookie"].split(";")[0];
   }
@@ -44,13 +44,50 @@ test("no auto-login, no credentials over HTTP, cross-origin or generic PVE proxy
   assert.equal((await http("../api2/json/nodes/lab/shell")).status,404);
   assert.deepEqual(calls,[]);
 });
+
+test("short login and a saved PAM login are sent to PVE with exactly one fixed realm", async t => {
+  const {http,calls}=harness(t);
+  for (const username of ["teacher","teacher@pam"]) {
+    const r=await http("login",{body:{username,password:"fixture",realm:"pve"}});
+    assert.equal(r.status,200); assert.deepEqual(calls.at(-1),["/access/ticket",{username:good.username,password:"fixture","new-format":"1"}]);
+  }
+});
+
+test("foreign realms and malformed usernames are refused without forwarding credentials", async t => {
+  const {http,calls}=harness(t);
+  for (const username of ["teacher@pve","root@ldap","teacher@pam@pam","@pam","teacher@","no user","user!token",""]) {
+    const r=await http("login",{body:{username,password:"fixture"}});
+    assert.equal(r.status,400,username);
+    assert.equal(r.headers["Set-Cookie"],undefined);
+  }
+  assert.deepEqual(calls,[]);
+});
+
+test("mismatched upstream identities cannot create a session at login or after OTP", async t => {
+  for (const step of ["login","otp"]) {
+    let first=true;
+    const {http}=harness(t,{request:async()=>{
+      if (step==="otp" && first) { first=false;return {...good,NeedTFA:1,ticket:"PVE:!tfa!challenge"}; }
+      return {...good,username:"root@pam",ticket:"PVE:root@pam:fixture"};
+    }});
+    const login=await http("login",{body:{username:"teacher",password:"fixture"}});
+    let result=login;
+    if (step==="otp") {
+      assert.deepEqual(login.json,{tfa:true});
+      const cookie=login.headers["Set-Cookie"].split(";")[0];
+      result=await http("otp",{cookie,body:{otp:"123456"}});
+      assert.equal((await http("center",{cookie})).status,401);
+    }
+    assert.ok(result.status>=400,step); assert.equal(result.headers["Set-Cookie"],undefined);
+  }
+});
 test("ticket stays server-side; ACL-checked fixed routes only; serial reservation expires", async t => {
   let time=0, busy=false;
   const {gateway,http,login,enter,calls} = harness(t,{now:()=>time,assessmentBusy:()=>busy});
   const cookie = await login();
   const center=await enter(cookie);
   assert.ok(!cookie.includes("teacher") && !cookie.includes("PVE:"));
-  assert.deepEqual((await http("session",{method:"GET",cookie})).json,{user:"teacher@pve"});
+  assert.deepEqual((await http("session",{method:"GET",cookie})).json,{user:good.username});
   const open = (id,mode="serial") => http(id+"/open",{cookie,body:{mode,center,node:"other.invalid"}});
   assert.equal((await open(107)).status,404);
   busy=true; assert.equal((await open(101)).status,409);
@@ -73,12 +110,12 @@ test("TFA challenge is not a session and must be satisfied upstream", async t =>
     calls.push(fields);
     return calls.length===1 ? {...good,NeedTFA:1,ticket:"PVE:!tfa!challenge"} : good;
   }});
-  const r=await http("login",{body:{username:"teacher@pve",password:"fixture"}});
+  const r=await http("login",{body:{username:"teacher",password:"fixture"}});
   assert.deepEqual(r.json,{tfa:true}); const cookie=r.headers["Set-Cookie"].split(";")[0];
   assert.equal((await http("101/open",{cookie,body:{mode:"serial"}})).status,401);
   assert.equal((await http("center",{cookie})).status,401);
-  const otp=await http("otp",{cookie,body:{otp:"123456"}});
-  assert.equal(otp.status,200); assert.deepEqual(calls[1],{username:"teacher@pve",password:"totp:123456","tfa-challenge":"PVE:!tfa!challenge"});
+  const otp=await http("otp",{cookie,body:{otp:"123456",username:"root@pam"}});
+  assert.equal(otp.status,200); assert.deepEqual(calls[1],{username:good.username,password:"totp:123456","tfa-challenge":"PVE:!tfa!challenge"});
   assert.deepEqual((await http("session",{method:"GET",cookie})).json,{user:null});
 });
 test("VM.Console denial is reported without a ticket or leaked serial lock", async t => {
@@ -177,9 +214,9 @@ for(const sharedCookie of [true,false]) test("entering a new center immediately 
   assert.equal((await open(b,current)).status,200);
 });
 
-test("authenticated centers are isolated by exact PVE principal; neither another realm nor a forged lease can displace an operator",async t=>{
+test("authenticated centers are isolated by PAM account; neither another user nor a forged lease can displace an operator",async t=>{
   const {login,enter,http,open,active}=centerFixture(t);
-  const a=await login("teacher@pve"), b=await login("teacher@pam"), ac=await enter(a);
+  const a=await login("teacher"), b=await login("operator"), ac=await enter(a);
   const own=await active(a,ac,101);
   assert.equal((await http("center",{cookie:a,headers:{origin:"https://other.invalid"}})).status,403);
   const bc=await enter(b);
@@ -192,9 +229,9 @@ test("authenticated centers are isolated by exact PVE principal; neither another
 test("root@pam center entry retires every managed user's existing center; a similar root name grants no such power",async t=>{
   const {login,enter,active,open,gateway}=centerFixture(t);
   const a=await login(), ac=await enter(a), own=await active(a,ac,101);
-  const limited=await login("root@pve"), lc=await enter(limited), other=await active(limited,lc,103,"vnc");
+  const limited=await login("root-test"), lc=await enter(limited), other=await active(limited,lc,103,"vnc");
   assert.equal(own.peer.destroyed,false);
-  const root=await login("root@pam");
+  const root=await login("root");
   assert.equal(own.peer.destroyed,false); assert.equal(other.peer.destroyed,false); // Login alone is not center entry.
   const rc=await enter(root);
   assert.equal(own.peer.destroyed,true); assert.equal(other.peer.destroyed,true); assert.equal(gateway.routerBusy(),false);
@@ -234,7 +271,7 @@ test("stale or absent center cannot log out the active tab sharing its session c
     assert.equal(r.status,409); assert.equal(r.json.code,"CENTER_REPLACED");
     assert.equal(r.headers["Set-Cookie"],undefined);
   }
-  assert.deepEqual((await http("session",{cookie,method:"GET"})).json,{user:"teacher@pve"});
+  assert.deepEqual((await http("session",{cookie,method:"GET"})).json,{user:good.username});
   assert.equal(live.peer.destroyed,false); assert.equal((await open(cookie,center,102)).status,200);
   const done=await http("logout",{cookie,body:{center}});
   assert.equal(done.status,200); assert.match(done.headers["Set-Cookie"],/Max-Age=0/);

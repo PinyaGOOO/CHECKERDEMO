@@ -37,7 +37,7 @@ function showSession(result) {
   $("login").hidden = !!result.tfa;
   $("verify").hidden = !result.tfa;
   $("workbench").hidden = !user;
-  $("username-display").textContent = user || "";
+  $("username-display").textContent = (user || "").replace(/@pam$/, "");
   $("password").value = ""; $("otp").value = "";
   status("");
   if (result.tfa) $("otp").focus();

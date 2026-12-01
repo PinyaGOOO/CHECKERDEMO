@@ -19,11 +19,10 @@
       <p class="lead">Консоли подключаются автоматически. При входе с той же учётной записью в другом окне управление перейдёт туда.</p>
       <p id="notice" role="status" aria-live="polite">Проверяем сессию…</p>
       <section id="auth" hidden aria-labelledby="access-heading">
-        <h2 id="access-heading">Вход через Proxmox</h2>
-        <p>Используйте свою учётную запись Proxmox с правом на консоль этой VM.</p>
+        <h2 id="access-heading">Вход</h2>
         <form id="login" method="post">
-          <label for="username">Логин с областью</label>
-          <input id="username" type="text" autocomplete="username" spellcheck="false" placeholder="user@pam" required maxlength="250">
+          <label for="username">Логин</label>
+          <input id="username" type="text" autocomplete="username" autocapitalize="none" spellcheck="false" required maxlength="104">
           <label for="password">Пароль</label>
           <input id="password" type="password" autocomplete="current-password" required>
           <button type="submit" class="primary">Войти</button>

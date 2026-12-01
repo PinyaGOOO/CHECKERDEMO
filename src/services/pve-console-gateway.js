@@ -143,12 +143,15 @@ export function createPveConsoleGateway({ assessmentBusy = () => false, request 
           if (typeof input.otp !== "string" || !/^\d{6,8}$/.test(input.otp)) throw fault(400,"Введите код TOTP");
           fields = {username:s.user,password:"totp:" + input.otp, "tfa-challenge":s.ticket};
         } else {
-          if (typeof input.username !== "string" || !/^[^\s@:!\x00-\x1f]{1,100}@[a-zA-Z0-9._-]{1,64}$/.test(input.username) ||
-              typeof input.password !== "string" || !input.password || input.password.length > 1024) throw fault(400,"Введите логин с realm и пароль");
-          fields = {username:input.username, password:input.password, "new-format":"1"};
+          // Accept an existing password-manager entry too, but never let the
+          // client choose which Proxmox identity provider receives a password.
+          const login = typeof input.username === "string" ? input.username.trim().replace(/@pam$/, "") : "";
+          if (!/^[^\s@:/!\\\x00-\x1f\x7f]{1,100}$/.test(login) ||
+              typeof input.password !== "string" || !input.password || input.password.length > 1024) throw fault(400,"Введите логин и пароль");
+          fields = {username:login + "@pam", password:input.password, "new-format":"1"};
         }
         const data = await request("/access/ticket", fields);
-        if (typeof data.ticket !== "string" || !data.ticket.startsWith("PVE:") || typeof data.username !== "string" ||
+        if (typeof data.ticket !== "string" || !data.ticket.startsWith("PVE:") || data.username !== fields.username ||
             typeof data.CSRFPreventionToken !== "string") throw fault(502,"Некорректный ответ Proxmox");
         const tfa = !!data.NeedTFA || data.ticket.startsWith("PVE:!tfa!");
         if (!tfa && /[;\s\x00-\x1f]/.test(data.ticket)) throw fault(502,"Некорректный ответ Proxmox");
